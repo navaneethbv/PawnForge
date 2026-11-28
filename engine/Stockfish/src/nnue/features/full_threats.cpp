@@ -54,19 +54,17 @@ constexpr auto init_threat_luts() {
         u16 offset = 0;
         for (Square from = SQ_A1; from <= SQ_H8; ++from)
         {
-            for (Square to = SQ_A1; to <= SQ_H8; ++to)
-            {
-                Bitboard attacks = (pt != PAWN) ? Attacks::PseudoAttacks[pt][from]
-                                 : (to < from)  ? Attacks::PseudoAttacks[BLACK][from]
-                                                : Attacks::PseudoAttacks[WHITE][from];
-                tables.lut2[pt][from][to] =
-                  offset + constexpr_popcount(((1ULL << to) - 1) & attacks);
-            }
+            // Pawns attack downward for lower targets, upward for higher ones
+            const Bitboard below = Attacks::attacks_bb(pt, from, BLACK);
+            const Bitboard above = Attacks::attacks_bb(pt, from, WHITE);
+            auto&          row   = tables.lut2[pt][from];
 
-            if (pt != PAWN)
-                offset += constexpr_popcount(Attacks::PseudoAttacks[pt][from]);
-            else if (from >= SQ_A2 && from <= SQ_H7)
-                offset += constexpr_popcount(Attacks::PseudoAttacks[WHITE][from]);
+            for (Square to = SQ_A1; to <= SQ_H8; ++to)
+                row[to] =
+                  offset + constexpr_popcount(((1ULL << to) - 1) & (to < from ? below : above));
+
+            if (pt != PAWN || (from >= SQ_A2 && from <= SQ_H7))
+                offset += constexpr_popcount(above);
         }
 
         offsets[pt] = offset;
@@ -107,11 +105,11 @@ constexpr ThreatLUTs threat_luts = init_threat_luts();
 // Index of a feature for a given king position and another piece on some square
 sf_always_inline IndexType FullThreats::make_index(
   Color perspective, Piece attacker, Square from, Square to, Piece attacked, Square ksq) {
-    const i8 orientation   = OrientTBL[ksq] ^ (56 * perspective);
+    const u8 orientation   = OrientTBL[ksq] ^ (56 * perspective);
     unsigned from_oriented = u8(from) ^ orientation;
     unsigned to_oriented   = u8(to) ^ orientation;
 
-    i8       swap              = 8 * perspective;
+    const u8 swap              = 8 * perspective;
     unsigned attacker_oriented = attacker ^ swap;
     unsigned attacked_oriented = attacked ^ swap;
 

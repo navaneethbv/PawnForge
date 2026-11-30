@@ -126,6 +126,57 @@ async function cachedResult(key, compute) {
 const configuredHash = Number(process.env.PAWNFORGE_ENGINE_HASH_MB ?? 64);
 const ENGINE_HASH_MB = Number.isInteger(configuredHash) && configuredHash >= 16 && configuredHash <= 2048 ? configuredHash : 64;
 
+function parsePrincipalVariation(line) {
+  if (!line.startsWith('info depth ')) return null;
+  const fields = line.split(' ');
+  const rankIndex = fields.indexOf('multipv');
+  const scoreIndex = fields.indexOf('score');
+  const pvIndex = fields.indexOf('pv');
+  if (rankIndex < 0 || scoreIndex < 0 || pvIndex < 0) return null;
+  const scoreType = fields[scoreIndex + 1];
+  const uci = fields[pvIndex + 1];
+  if (!uci || !['cp', 'mate'].includes(scoreType)) return null;
+  return {
+    depth: Number(fields[2]),
+    rank: Number(fields[rankIndex + 1]),
+    evalCp: parseScore(scoreType, fields[scoreIndex + 2]),
+    bound: ['lowerbound', 'upperbound'].includes(fields[scoreIndex + 3]),
+    pv: fields.slice(pvIndex + 1).join(' '),
+    uci
+  };
+}
+
+async function collectPositionAnalysis(worker, fen, onDepth) {
+  let currentDepth = 0;
+  let checkmateScore = null;
+  const variations = new Map();
+  const buildResult = () => {
+    const topMoves = [...variations.values()].sort((a, b) => a.rank - b.rank);
+    const bestEvalCp = topMoves[0]?.evalCp ?? checkmateScore ?? 0;
+    return { fen, topMoves, bestEvalCp, source: 'stockfish' };
+  };
+
+  while (true) {
+    const line = await worker.waitFor(() => true, 8000);
+    if (line.startsWith('bestmove')) return buildResult();
+    if (/ score mate 0(?: |$)/.test(line)) {
+      checkmateScore = parseScore('mate', 0);
+    }
+    const variation = parsePrincipalVariation(line);
+    if (!variation || variation.depth < currentDepth) continue;
+    const { depth, rank, evalCp, bound, pv, uci } = variation;
+    if (depth > currentDepth) {
+      if (currentDepth >= 6) onDepth?.(currentDepth, buildResult());
+      variations.clear();
+      currentDepth = depth;
+    }
+    // Keep an exact score when Stockfish retries a line at the same depth.
+    if (!bound || !variations.has(rank)) {
+      variations.set(rank, { rank, evalCp, pv, uci });
+    }
+  }
+}
+
 // ── Engine Pool ──
 class EnginePool {
   constructor(size) {
@@ -152,10 +203,9 @@ class EnginePool {
     if (!this.enabled || this.workers.length === 0) {
       throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
     }
-    const key = String(fen || '').split(' ').slice(0, 2).join(' ');
     let hash = 0;
-    for (let i = 0; i < key.length; i++) hash = ((hash * 31) + key.charCodeAt(i)) | 0;
-    const preferred = this.workers[Math.abs(hash) % this.workers.length];
+    for (const character of fen) hash = (hash * 31 + character.codePointAt(0)) % 2147483647;
+    const preferred = this.workers[hash % this.workers.length];
     const minPending = Math.min(...this.workers.map((w) => w.pending));
     return preferred.pending <= minPending ? preferred : this.acquire();
   }
@@ -171,39 +221,7 @@ class EnginePool {
       w.send(`position fen ${fen}`);
       w.send(searchMoves.length ? `go depth ${depth} searchmoves ${searchMoves.join(' ')}` : `go depth ${depth}`);
 
-      const topById = new Map();
-      let checkmateScore = null;
-      let currentDepth = 0;
-      let lastEmittedDepth = 0;
-      const buildResult = () => {
-        const topMoves = [...topById.values()].sort((a, b) => a.rank - b.rank);
-        const bestEvalCp = topMoves.length > 0 ? topMoves[0].evalCp : (checkmateScore ?? 0);
-        return { fen, topMoves, bestEvalCp, source: 'stockfish' };
-      };
-
-      while (true) {
-        const line = await w.waitFor(() => true, 8000);
-        if (line.startsWith('bestmove')) break;
-        if (!line.startsWith('info')) continue;
-        if (/ score mate 0\b/.test(line)) {
-          checkmateScore = parseScore('mate', 0);
-        }
-        const m = line.match(/^info depth (\d+) .*?multipv (\d+).*?score (cp|mate) (-?\d+)( (?:lower|upper)bound)?.* pv (.+)$/);
-        if (!m) continue;
-        const lineDepth = Number(m[1]);
-        if (onDepth && currentDepth >= 6 && lineDepth > currentDepth && currentDepth > lastEmittedDepth && topById.size > 0) {
-          lastEmittedDepth = currentDepth;
-          onDepth(currentDepth, buildResult());
-        }
-        if (lineDepth > currentDepth) currentDepth = lineDepth;
-        // Keep exact scores; only store a bound if we have no score for this rank yet.
-        const mpv = Number(m[2]);
-        if (!m[5] || !topById.has(mpv)) {
-          topById.set(mpv, { rank: mpv, evalCp: parseScore(m[3], m[4]), pv: m[6], uci: m[6].split(' ')[0] });
-        }
-      }
-
-      return buildResult();
+      return collectPositionAnalysis(w, fen, onDepth);
     }, signal));
   }
 

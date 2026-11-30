@@ -725,24 +725,55 @@ test('piece scoring explains when the local server only returns position analysi
   await expect(page.locator('#pawnforge-piece-status')).toContainText('Update and restart the local PawnForge server');
 });
 
-test('streams progressive depth candidates before final analysis completes', async ({ page }) => {
-  await page.route('**/api/analyze/position', async (route) => {
-    const body = route.request().postDataJSON();
-    expect(body.stream).toBe(true);
-    const sse = [
-      `data: ${JSON.stringify({ type: 'partial', depth: 8, targetDepth: 16, result: { topMoves: [{ uci: 'e2e4', evalCp: 25, pv: 'e2e4 e7e5' }] } })}`,
-      `data: ${JSON.stringify({ type: 'final', result: { topMoves: [{ uci: 'd2d4', evalCp: 35, pv: 'd2d4 d7d5' }] } })}`
-    ].join('\n\n') + '\n\n';
-    await route.fulfill({
-      status: 200,
-      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
-      body: sse
-    });
-  });
+test('renders partial candidates before the engine sends the final result', async ({ page }) => {
   await page.setContent('<!doctype html><body></body>');
+  await page.evaluate(() => {
+    window.fetch = async (_url, options) => {
+      if (!JSON.parse(options.body).stream) throw new Error('Expected a streaming request.');
+      const encoder = new TextEncoder();
+      const send = (controller, event) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      return new Response(new ReadableStream({
+        start(controller) {
+          send(controller, { type: 'partial', depth: 6, targetDepth: 8, result: { topMoves: [{ uci: 'e2e4', evalCp: 25, pv: 'e2e4 e7e5' }] } });
+          window.finishAnalysis = () => {
+            send(controller, { type: 'final', result: { topMoves: [{ uci: 'd2d4', evalCp: 35, pv: 'd2d4 d7d5' }] } });
+            controller.close();
+          };
+        }
+      }), { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+  });
   await injectOverlay(page);
   await page.locator('#pawnforge-fen').fill('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
   await page.locator('#pawnforge-use-fen').click();
-  await expect(page.locator('#pawnforge-hud-candidates button').first()).toContainText('D2 ➜ D4');
+  const firstCandidate = page.locator('#pawnforge-hud-candidates button').first();
+  await expect(firstCandidate).toContainText('E2 ➜ E4');
+  await expect(page.locator('#pawnforge-hint')).toContainText('Refining depth 6/8');
+  await page.evaluate(() => window.finishAnalysis());
+  await expect(firstCandidate).toContainText('D2 ➜ D4');
   await expect(page.locator('#pawnforge-hint')).toContainText('Source: manual FEN');
+});
+
+test('detects a change exposed only through the extension FEN relay on an idle board', async ({ page }) => {
+  await chessComFixture(page);
+  await page.evaluate((fen) => {
+    window.relayFen = fen;
+    window.analyzedFens = [];
+    window.chrome.runtime = {
+      id: 'pawnforge-test',
+      sendMessage(message, callback) {
+        if (message.type === 'read-page-fen') return callback({ fen: window.relayFen });
+        if (message.type === 'analyze-position') {
+          window.analyzedFens.push(message.payload.fen);
+          return Promise.resolve({ data: { topMoves: [{ uci: 'h7h6', evalCp: 10, pv: 'h7h6' }] } });
+        }
+        return Promise.resolve();
+      }
+    };
+  }, blackToMove);
+  await injectOverlay(page);
+  await expect(page.locator('#pawnforge-hint')).toContainText('Source: page FEN');
+  const nextFen = blackToMove.replace(' b ', ' w ');
+  await page.evaluate((fen) => { window.relayFen = fen; }, nextFen);
+  await expect.poll(() => page.evaluate(() => window.analyzedFens.at(-1))).toBe(nextFen);
 });

@@ -759,6 +759,7 @@ test('detects a change exposed only through the extension FEN relay on an idle b
   await page.evaluate((fen) => {
     window.relayFen = fen;
     window.analyzedFens = [];
+    window.chrome ??= {};
     window.chrome.runtime = {
       id: 'pawnforge-test',
       sendMessage(message, callback) {

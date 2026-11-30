@@ -58,6 +58,8 @@
   let manualFen = null;
   let failedAnalysis = null;
   let selectedMove = null;
+  let hudPosition = null;
+  let hudSizeObserver = null;
   let activeCandidates = [];
   let currentSnapshot = null;
   let pointerMove = null;
@@ -268,6 +270,34 @@
       color: #f1f5f9;
       font-weight: 600;
     }
+    .pawnforge-eval-bar {
+      position: relative;
+      height: 14px;
+      margin-bottom: 8px;
+      border-radius: 7px;
+      overflow: hidden;
+      background: #1e293b;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+    }
+    .pawnforge-eval-fill {
+      height: 100%;
+      width: 50%;
+      background: linear-gradient(90deg, #f8fafc, #e2e8f0);
+      transition: width 180ms ease;
+    }
+    .pawnforge-eval-bar-label {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: #0f172a;
+      text-shadow: 0 0 4px rgba(248, 250, 252, 0.9), 0 0 2px rgba(248, 250, 252, 0.9);
+      pointer-events: none;
+    }
     .pawnforge-candidate-list { display: flex; flex-direction: column; gap: 4px; margin-top: 9px; }
     .pawnforge-candidate-pill {
       display: flex;
@@ -320,6 +350,10 @@
       border-radius: 8px;
       background: rgba(239, 68, 68, 0.38);
       box-shadow: 0 0 18px rgba(239, 68, 68, 0.9), inset 0 0 12px rgba(239, 68, 68, 0.34);
+    }
+    .pawnforge-pointer-arrow {
+      overflow: visible;
+      filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.65));
     }
     .pawnforge-piece-origin {
       border: 3px dashed #38bdf8;
@@ -374,6 +408,10 @@
     </div>
     <div id="pawnforge-hud-body">
       <div id="pawnforge-verdict" role="status" aria-live="polite"></div>
+      <div id="pawnforge-eval-bar" class="pawnforge-eval-bar" hidden aria-label="Position evaluation bar">
+        <div id="pawnforge-eval-fill" class="pawnforge-eval-fill"></div>
+        <span id="pawnforge-eval-bar-label" class="pawnforge-eval-bar-label"></span>
+      </div>
       <div id="pawnforge-hud-msg" role="status" aria-live="polite">Looking for a chess position...</div>
       <label><input id="pawnforge-approximate" type="checkbox" /> Analyze approximate DOM position (special move rights unknown)</label>
       <label title="Suggest a move that gives up some advantage (an inaccuracy), never a mistake or blunder"><input id="pawnforge-weaker" type="checkbox" /> Suggest weaker moves</label>
@@ -449,6 +487,9 @@
   const switchEl = hud.querySelector('#pawnforge-coach-switch');
   const msgEl = hud.querySelector('#pawnforge-hud-msg');
   const verdictEl = hud.querySelector('#pawnforge-verdict');
+  const evalBarEl = hud.querySelector('#pawnforge-eval-bar');
+  const evalFillEl = hud.querySelector('#pawnforge-eval-fill');
+  const evalBarLabelEl = hud.querySelector('#pawnforge-eval-bar-label');
   const candidateEl = hud.querySelector('#pawnforge-hud-candidates');
   const sideEl = hud.querySelector('#pawnforge-side');
   const depthEl = hud.querySelector('#pawnforge-depth');
@@ -502,6 +543,7 @@
     openPositionEl.disabled = !exactPositionAvailable;
     copyStatusEl.textContent = '';
     candidateEl.replaceChildren();
+    evalBarEl.hidden = true;
     miniSummaryEl.textContent = '';
     removePointers();
     clearVerdict();
@@ -711,8 +753,10 @@
   }
 
   function sideFromMoveListText() {
+    const containers = [...document.querySelectorAll('l4x, .moves, .move-list, .tview2, [class*="move-list" i], [class*="moves" i]')];
+    const scope = containers.length ? containers.flatMap((container) => [...container.querySelectorAll('*')]) : [...document.querySelectorAll('body *')];
     const rows = [];
-    for (const element of document.querySelectorAll('body *')) {
+    for (const element of scope) {
       const text = moveRowText(element.textContent);
       if (!/^\d+\.\s*\S+(?:\s+\S+)?$/.test(text)) continue;
       rows.push(text);
@@ -925,6 +969,57 @@
     }
   }
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function updateMoveArrow(arrowSvg, board, origin, target) {
+    if (!arrowSvg || !origin || !target) return;
+    const width = Math.max(1, board.rect.width);
+    const height = Math.max(1, board.rect.height);
+    arrowSvg.style.left = `${board.rect.left}px`;
+    arrowSvg.style.top = `${board.rect.top}px`;
+    arrowSvg.style.width = `${width}px`;
+    arrowSvg.style.height = `${height}px`;
+    arrowSvg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+
+    const x1 = origin.left - board.rect.left + origin.width / 2;
+    const y1 = origin.top - board.rect.top + origin.height / 2;
+    const x2 = target.left - board.rect.left + target.width / 2;
+    const y2 = target.top - board.rect.top + target.height / 2;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const distance = Math.hypot(dx, dy);
+    if (distance < 4) { arrowSvg.replaceChildren(); return; }
+
+    const ux = dx / distance;
+    const uy = dy / distance;
+    const squareSize = Math.min(origin.width, origin.height);
+    const headLen = Math.max(10, Math.min(squareSize * 0.42, distance * 0.45));
+    const headWidth = headLen * 0.78;
+    const shaftWidth = Math.max(4, squareSize * 0.16);
+    const startOffset = Math.min(squareSize * 0.22, distance * 0.2);
+    const sx = x1 + ux * startOffset;
+    const sy = y1 + uy * startOffset;
+    const bx = x2 - ux * headLen;
+    const by = y2 - uy * headLen;
+    const px = -uy * (headWidth / 2);
+    const py = ux * (headWidth / 2);
+
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', sx.toFixed(1));
+    line.setAttribute('y1', sy.toFixed(1));
+    line.setAttribute('x2', bx.toFixed(1));
+    line.setAttribute('y2', by.toFixed(1));
+    line.setAttribute('stroke', 'rgba(239, 68, 68, 0.85)');
+    line.setAttribute('stroke-width', shaftWidth.toFixed(1));
+    line.setAttribute('stroke-linecap', 'round');
+
+    const head = document.createElementNS(SVG_NS, 'polygon');
+    head.setAttribute('points', `${x2.toFixed(1)},${y2.toFixed(1)} ${(bx + px).toFixed(1)},${(by + py).toFixed(1)} ${(bx - px).toFixed(1)},${(by - py).toFixed(1)}`);
+    head.setAttribute('fill', 'rgba(239, 68, 68, 0.92)');
+
+    arrowSvg.replaceChildren(line, head);
+  }
+
   function updatePointerPositions() {
     const element = currentSnapshot?.board?.element;
     const hasPointers = pointerMove || verdictMarker;
@@ -939,11 +1034,12 @@
     if (!pointerMove) return;
     const origin = squareRect(board, pointerMove.from);
     const target = squareRect(board, pointerMove.to);
-    const [originEl, targetEl] = pointerElements;
+    const [originEl, targetEl, arrowEl] = pointerElements;
     for (const [el, rect] of [[originEl, origin], [targetEl, target]]) {
       if (!el || !rect) continue;
       placeOnSquare(el, rect);
     }
+    updateMoveArrow(arrowEl, board, origin, target);
   }
 
   function renderSquarePointers(from, to) {
@@ -955,8 +1051,12 @@
     const target = document.createElement('div');
     target.className = 'pawnforge-pointer pawnforge-pointer-target';
     target.dataset.pawnforgePointer = 'target';
-    pointerElements = [origin, target];
-    document.body.append(origin, target);
+    const arrow = document.createElementNS(SVG_NS, 'svg');
+    arrow.setAttribute('class', 'pawnforge-pointer pawnforge-pointer-arrow');
+    arrow.dataset.pawnforgePointer = 'arrow';
+    arrow.setAttribute('aria-hidden', 'true');
+    pointerElements = [origin, target, arrow];
+    document.body.append(origin, target, arrow);
     updatePointerPositions();
   }
 
@@ -1128,12 +1228,37 @@
     return 'piece';
   }
 
+  function formatUciMove(uci, separator = ' ➜ ') {
+    const from = uci.slice(0, 2).toUpperCase();
+    const to = uci.slice(2, 4).toUpperCase();
+    const promotion = uci.length > 4 ? `=${uci[4].toUpperCase()}` : '';
+    return `${from}${separator}${to}${promotion}`;
+  }
+
+  function updateEvalBar(evalCp) {
+    const score = whiteView(evalCp, currentSideToMove());
+    if (!Number.isFinite(score)) {
+      evalBarEl.hidden = true;
+      return;
+    }
+    let whitePercent;
+    if (Math.abs(score) >= 99000) whitePercent = score > 0 ? 100 : 0;
+    else whitePercent = Math.max(5, Math.min(95, 100 / (1 + Math.exp(-score / 250))));
+    evalFillEl.style.width = `${whitePercent.toFixed(1)}%`;
+    evalBarLabelEl.textContent = formatEvaluation(score);
+    evalBarEl.hidden = false;
+  }
+
   function selectCandidate(index) {
     if (!Number.isInteger(index) || index < 0) return;
     const candidate = activeCandidates.at(index);
     if (!candidate || typeof candidate.uci !== 'string' || candidate.uci.length < 4) return;
     const from = candidate.uci.slice(0, 2).toUpperCase();
     const to = candidate.uci.slice(2, 4).toUpperCase();
+    const promotionNames = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' };
+    const promotionSuffix = candidate.uci.length > 4 && promotionNames[candidate.uci[4].toLowerCase()]
+      ? ` (promote to ${promotionNames[candidate.uci[4].toLowerCase()]})`
+      : '';
     const turn = (currentSnapshot?.fen || '').split(' ')[1] === 'b' ? 'Black' : 'White';
     const pieceName = pieceNameAt(currentSnapshot?.fen, candidate.uci.slice(0, 2));
     const moveLine = typeof candidate.pv === 'string' ? candidate.pv.split(/\s+/).slice(0, 5).join(' ') : '';
@@ -1141,7 +1266,7 @@
     const summary = document.createElement('div');
     const move = document.createElement('span');
     move.className = 'pawnforge-move-tag';
-    move.textContent = `${from} ➜ ${to}`;
+    move.textContent = formatUciMove(candidate.uci);
     const evaluation = document.createElement('span');
     evaluation.className = 'pawnforge-eval-tag';
     evaluation.textContent = formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()));
@@ -1151,8 +1276,9 @@
     const loss = weakerLoss(candidate);
     const advice = loss === null ? 'should move' : `could play a weaker move (about ${(loss / 100).toFixed(1)} pawns below best):`;
     const lineSuffix = moveLine ? ` · ${moveLine}` : '';
-    explanation.textContent = `${turn} ${advice} the ${pieceName} on ${from} to ${to}${lineSuffix}`;
+    explanation.textContent = `${turn} ${advice} the ${pieceName} on ${from} to ${to}${promotionSuffix}${lineSuffix}`;
     msgEl.append(summary, explanation);
+    updateEvalBar(candidate.evalCp);
     updateMiniSummary(candidate);
     candidateEl.querySelectorAll('.pawnforge-candidate-pill').forEach((element, candidateIndex) => {
       const selected = candidateIndex === index;
@@ -1190,7 +1316,7 @@
   }
 
   function updateMiniSummary(candidate) {
-    const move = `${candidate.uci.slice(0, 2).toUpperCase()}➜${candidate.uci.slice(2, 4).toUpperCase()}`;
+    const move = formatUciMove(candidate.uci, '➜');
     const verdictLabel = verdictEl.querySelector('.pawnforge-verdict-label')?.textContent;
     const verdictSuffix = verdictLabel ? ` · ${verdictLabel}` : '';
     miniSummaryEl.textContent = `${move} ${formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()))}${verdictSuffix}`;
@@ -1212,7 +1338,7 @@
       rank.textContent = `#${index + 1}`;
       const move = document.createElement('span');
       move.className = 'pawnforge-candidate-move';
-      move.textContent = `${candidate.uci.slice(0, 2).toUpperCase()} ➜ ${candidate.uci.slice(2, 4).toUpperCase()}`;
+      move.textContent = formatUciMove(candidate.uci);
       const evaluation = document.createElement('span');
       evaluation.className = 'pawnforge-candidate-eval';
       evaluation.textContent = formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()));
@@ -1787,11 +1913,12 @@
   }
 
   const isBoolean = (value) => typeof value === 'boolean';
+  const isHudPosition = (value) => Boolean(value) && Number.isFinite(value.left) && Number.isFinite(value.top);
 
   async function loadSettings() {
     if (!extensionStorage) return;
     try {
-      const stored = await extensionStorage.get(['endpoint', 'approximate', 'depth', 'weaker', 'minimized', 'botMode', 'pieceScores', 'pieceScoreFormat']);
+      const stored = await extensionStorage.get(['endpoint', 'approximate', 'depth', 'weaker', 'minimized', 'botMode', 'pieceScores', 'pieceScoreFormat', 'hudPosition']);
       // A stored value applies only when it is valid and the user has not changed that setting meanwhile.
       const apply = (key, isValid, set) => {
         if (!editedSettings.has(key) && isValid(stored[key])) set(stored[key]);
@@ -1804,6 +1931,9 @@
       apply('botMode', (value) => BOT_MODES.includes(value), (value) => { botMode = value; });
       apply('pieceScores', isBoolean, (value) => { pieceScoresEnabled = value; });
       apply('pieceScoreFormat', (value) => PIECE_SCORE_FORMATS.includes(value), (value) => { pieceScoreFormat = value; });
+      apply('hudPosition', isHudPosition, (value) => {
+        positionHud(value.left, value.top, hud.getBoundingClientRect());
+      });
       pieceScoresEl.checked = pieceScoresEnabled;
       pieceFormatEl.value = pieceScoreFormat;
       botModeEl.value = botMode;
@@ -1818,7 +1948,7 @@
     if (!extensionStorage || !extensionContextAlive()) return;
     try {
       extensionStorage.set({
-        endpoint, depth, minimized, botMode, pieceScoreFormat,
+        endpoint, depth, minimized, botMode, pieceScoreFormat, hudPosition,
         pieceScores: pieceScoresEnabled, approximate: approximateEl.checked, weaker: weakerEl.checked
       }).catch(() => {});
     } catch (_error) {
@@ -1837,8 +1967,11 @@
   }
 
   function positionHud(left, top, { width, height }) {
-    hud.style.left = `${Math.max(0, Math.min(left, window.innerWidth - width))}px`;
-    hud.style.top = `${Math.max(0, Math.min(top, window.innerHeight - height))}px`;
+    const clampedLeft = Math.round(Math.max(0, Math.min(left, window.innerWidth - width)));
+    const clampedTop = Math.round(Math.max(0, Math.min(top, window.innerHeight - height)));
+    hudPosition = { left: clampedLeft, top: clampedTop };
+    hud.style.left = `${clampedLeft}px`;
+    hud.style.top = `${clampedTop}px`;
     hud.style.right = 'auto';
     hud.style.bottom = 'auto';
   }
@@ -1849,7 +1982,40 @@
   }
 
   function onMouseUp() {
+    if (!dragging) return;
     dragging = false;
+    editedSettings.add('hudPosition');
+    persistSettings();
+  }
+
+  function isEditableTarget(target) {
+    if (!target || typeof target.tagName !== 'string') return false;
+    const tag = target.tagName.toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.isContentEditable);
+  }
+
+  function onKeyDown(event) {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || isEditableTarget(event.target)) return;
+    if (event.code === 'KeyP') {
+      event.preventDefault();
+      setActive(!active);
+    } else if (event.code === 'KeyM') {
+      event.preventDefault();
+      setMinimized(!minimized);
+      editedSettings.add('minimized');
+      persistSettings();
+    } else if (event.code === 'KeyC' && !copyFenEl.disabled) {
+      event.preventDefault();
+      copyFenEl.click();
+    } else if (/^Digit[1-5]$/.test(event.code) && active) {
+      const index = Number(event.code.slice(5)) - 1;
+      const candidate = activeCandidates.at(index);
+      if (candidate) {
+        event.preventDefault();
+        selectedMove = candidate.uci;
+        selectCandidate(index);
+      }
+    }
   }
 
   // Stops an instance whose extension context died or whose HUD was replaced by a newer instance.
@@ -1869,6 +2035,7 @@
     window.removeEventListener('mouseup', onMouseUp);
     window.removeEventListener('scroll', onViewportChange);
     window.removeEventListener('resize', onViewportChange);
+    window.removeEventListener('keydown', onKeyDown);
     hudSizeObserver?.disconnect();
     document.removeEventListener('pointerdown', onBoardPointerDown, true);
     removePointers();
@@ -2045,7 +2212,8 @@
   window.addEventListener('mouseup', onMouseUp);
   window.addEventListener('scroll', onViewportChange, { passive: true });
   window.addEventListener('resize', onViewportChange, { passive: true });
-  const hudSizeObserver = typeof ResizeObserver === 'function'
+  window.addEventListener('keydown', onKeyDown);
+  hudSizeObserver = typeof ResizeObserver === 'function'
     ? new ResizeObserver(() => { if (hud.style.left) keepHudInViewport(); })
     : null;
   hudSizeObserver?.observe(hud);

@@ -915,3 +915,60 @@ test('keeps the dragged panel reachable after the window narrows and shortens', 
   await page.locator('#pawnforge-save-endpoint').scrollIntoViewIfNeeded();
   await expect(page.locator('#pawnforge-save-endpoint')).toBeInViewport();
 });
+
+test('draws a board move arrow, eval bar, and promotion label for suggested moves', async ({ page }) => {
+  await chessComFixture(page);
+  await page.route('**/api/analyze/position', route => route.fulfill({
+    json: {
+      topMoves: [
+        { uci: 'e7e8n', evalCp: 420, pv: 'e7e8n g8f6' },
+        { uci: 'd2d4', evalCp: 120, pv: 'd2d4' }
+      ]
+    }
+  }));
+  await injectOverlay(page);
+  await page.locator('#pawnforge-fen').fill('4k3/4P3/8/8/8/8/3P4/4K3 w - - 0 1');
+  await page.locator('#pawnforge-use-fen').click();
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('E7 ➜ E8=N');
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('promote to knight');
+  await expect(page.locator('#pawnforge-eval-bar')).toBeVisible();
+  await expect(page.locator('#pawnforge-eval-bar-label')).toHaveText('+4.20');
+  await expect(page.locator('[data-pawnforge-pointer="arrow"] line')).toHaveCount(1);
+  await expect(page.locator('[data-pawnforge-pointer="arrow"] polygon')).toHaveCount(1);
+});
+
+test('supports keyboard shortcuts for candidates, minimize, copy, and coach toggle', async ({ page }) => {
+  await page.setContent(`<!doctype html><body><input id="fenInput" value="${start}"></body>`);
+  await page.route('**/api/analyze/position', route => route.fulfill({
+    json: {
+      topMoves: [
+        { uci: 'e2e4', evalCp: 30, pv: 'e2e4 e7e5' },
+        { uci: 'd2d4', evalCp: 20, pv: 'd2d4 d7d5' }
+      ]
+    }
+  }));
+  await page.evaluate(() => {
+    window.copiedText = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text) => { window.copiedText = text; } }
+    });
+  });
+  await injectOverlay(page);
+  await expect(page.locator('#pawnforge-hud-candidates button')).toHaveCount(2);
+
+  await page.keyboard.press('Alt+2');
+  await expect(page.locator('#pawnforge-hud-candidates button').nth(1)).toHaveClass(/active/);
+
+  await page.keyboard.press('Alt+c');
+  await expect.poll(() => page.evaluate(() => window.copiedText)).toBe(start);
+  await expect(page.locator('#pawnforge-copy-status')).toHaveText('FEN copied.');
+
+  await page.keyboard.press('Alt+m');
+  await expect(page.locator('#pawnforge-hud')).toHaveClass(/pawnforge-minimized/);
+  await page.keyboard.press('Alt+m');
+  await expect(page.locator('#pawnforge-hud')).not.toHaveClass(/pawnforge-minimized/);
+
+  await page.keyboard.press('Alt+p');
+  await expect(page.locator('#pawnforge-coach-switch')).not.toBeChecked();
+});

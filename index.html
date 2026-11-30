@@ -84,6 +84,9 @@
                     <marker id="coachArrowHeadTertiary" markerWidth="4" markerHeight="4" refX="2.5" refY="2" orient="auto">
                       <polygon points="0 0, 4 2, 0 4" fill="#f59e0b" />
                     </marker>
+                    <marker id="threatArrowHead" markerWidth="4" markerHeight="4" refX="2.5" refY="2" orient="auto">
+                      <polygon points="0 0, 4 2, 0 4" fill="#ef4444" />
+                    </marker>
                   </defs>
                 </svg>
                 <dialog id="promotionPicker" class="promotion-picker" aria-label="Choose a promotion piece">
@@ -107,6 +110,8 @@
                 </div>
               </div>
             </div>
+
+            <div id="materialBar" class="material-bar" aria-label="Captured pieces and material balance" hidden></div>
 
             <div class="board-controls">
               <button id="flipBtn" class="btn" type="button" title="Flip board (F)">
@@ -253,12 +258,16 @@
                     <option>5</option>
                   </select>
                 </label>
+                <button id="threatBtn" class="btn" type="button" title="Show what the opponent threatens if it were their turn (X)">
+                  <span>Show threat</span>
+                </button>
                 <button id="analyzePositionBtn" class="btn btn-primary" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-analyze" /></svg><span>Analyze position</span>
                 </button>
               </div>
             </div>
 
+            <div id="threatBanner" class="threat-banner" role="status" aria-live="polite" hidden></div>
             <div id="topMovesContainer" class="top-moves-container">
               <div class="placeholder-text">Run an analysis to see the engine's best lines for this position.</div>
             </div>
@@ -318,6 +327,7 @@
                   <button id="navPrev" class="btn btn-icon btn-sm" type="button" title="Previous move (←)" aria-label="Previous move"><svg class="icon" aria-hidden="true"><use href="#i-prev" /></svg></button>
                   <button id="navNext" class="btn btn-icon btn-sm" type="button" title="Next move (→)" aria-label="Next move"><svg class="icon" aria-hidden="true"><use href="#i-next" /></svg></button>
                   <button id="navLast" class="btn btn-icon btn-sm" type="button" title="Last move" aria-label="Last move"><svg class="icon" aria-hidden="true"><use href="#i-last" /></svg></button>
+                  <button id="navNextMistake" class="btn btn-sm" type="button" title="Jump to next mistake or blunder" disabled>Next mistake</button>
                 </div>
               </div>
               <canvas id="evalGraph" width="700" height="180" aria-label="Evaluation graph. Click to jump to a move."></canvas>
@@ -421,6 +431,7 @@
         <span><kbd>F</kbd> flip</span>
         <span><kbd>Z</kbd> undo</span>
         <span><kbd>H</kbd> coach</span>
+        <span><kbd>X</kbd> threat</span>
         <span><kbd>Space</kbd> play hint</span>
       </footer>
     </div>

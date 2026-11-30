@@ -909,3 +909,89 @@ test('arrow keys skip moves whose review is still streaming', async ({ page }) =
   await page.keyboard.press('ArrowLeft');
   await expect(page.locator('.game-move.active')).toHaveText('e4');
 });
+
+test('click-to-move shows legal targets and updates the captured material bar', async ({ page }) => {
+  await load(page);
+  await expect(page.locator('#materialBar')).toBeHidden();
+  await page.locator('#board [data-square="e2"]').click();
+  await expect(page.locator('#boardSquareHighlights .board-legal-dot')).toHaveCount(2);
+  await page.locator('#board [data-square="e4"]').click();
+  await expect(page.locator('#moveList')).toContainText('e4');
+  await expect(page.locator('#boardSquareHighlights .board-legal-dot')).toHaveCount(0);
+
+  await page.locator('#board [data-square="d7"]').click();
+  await page.locator('#board [data-square="d5"]').click();
+  await page.locator('#board [data-square="e4"]').click();
+  await expect(page.locator('#boardSquareHighlights .board-legal-capture[data-legal-target="d5"]')).toHaveCount(1);
+  await page.locator('#board [data-square="d5"]').click();
+  await expect(page.locator('#moveList')).toContainText('exd5');
+  await expect(page.locator('#materialBar')).toBeVisible();
+  await expect(page.locator('#materialBar')).toContainText('+1');
+});
+
+test('position analysis streams intermediate depths and Show threat draws the opponent threat', async ({ page }) => {
+  await load(page);
+  const push = await controlledStream(page, '/api/analyze/position');
+  await page.locator('#analyzePositionBtn').click();
+  await push({
+    type: 'partial',
+    depth: 6,
+    targetDepth: 12,
+    result: { bestEvalCp: 25, topMoves: [{ uci: 'e2e4', evalCp: 25, pv: 'e2e4 e7e5' }] }
+  });
+  await expect(page.locator('#topMovesContainer')).toContainText('e4');
+  await expect(page.locator('#engineStatus')).toContainText('depth 6/12');
+  await push({
+    type: 'final',
+    result: { bestEvalCp: 35, topMoves: [{ uci: 'd2d4', evalCp: 35, pv: 'd2d4 d7d5' }] }
+  }, { close: true });
+  await expect(page.locator('#topMovesContainer')).toContainText('d4');
+
+  // Reload to clear the controlledStream fetch stub, then verify Show threat.
+  await load(page);
+  await page.route('**/api/analyze/position', async (route) => {
+    const body = route.request().postDataJSON();
+    expect(body.fen.split(' ')[1]).toBe('b');
+    await route.fulfill({ json: { bestEvalCp: 40, topMoves: [{ uci: 'e7e5', evalCp: 40, pv: 'e7e5' }] } });
+  });
+  await page.locator('#threatBtn').click();
+  await expect(page.locator('#threatBanner')).toBeVisible();
+  await expect(page.locator('#threatBanner')).toContainText('Black threatens e5');
+  await expect(page.locator('#boardArrowOverlay .threat-arrow-path')).toHaveCount(1);
+});
+
+test('game review Next mistake button jumps directly between turning points', async ({ page }) => {
+  await load(page);
+  const replay = new Chess();
+  const plies = ['e4', 'e5', 'Qh5', 'g6'].map((san, i) => {
+    replay.move(san);
+    const isBlunder = i === 3;
+    return {
+      ply: i + 1,
+      san,
+      fen: replay.fen(),
+      mover: i % 2 ? 'b' : 'w',
+      evalCp: isBlunder ? 450 : 0,
+      deltaCp: isBlunder ? 450 : 10,
+      accuracy: isBlunder ? 12 : 98,
+      category: isBlunder ? { key: 'blunder', label: 'Blunder' } : { key: 'best', label: 'Best' },
+      bestMove: isBlunder ? 'b8c6' : null
+    };
+  });
+  await page.route('**/api/analyze/game', (route) => route.fulfill({
+    json: {
+      opening: { eco: 'C20', name: "King's Pawn Game", bookPlies: 2 },
+      accuracy: { white: 98, black: 55 },
+      plyCount: plies.length,
+      plies,
+      turningPoints: [plies[3]],
+      evalGraph: plies.map((p) => ({ ply: p.ply, evalCp: p.evalCp }))
+    }
+  }));
+  await page.locator('[data-tab="game-review"]').click();
+  await page.locator('#pgnInput').fill('1. e4 e5 2. Qh5 g6 *');
+  await page.locator('#analyzeGameBtn').click();
+  await expect(page.locator('#navNextMistake')).toBeEnabled();
+  await page.locator('#navNextMistake').click();
+  await expect(page.locator('.game-move.active')).toHaveText('g6');
+});

@@ -55,6 +55,10 @@ const el = {
   importResults: $('importResults'),
   moveList: $('moveList'),
   status: $('engineStatus'),
+  materialBar: $('materialBar'),
+  threatBtn: $('threatBtn'),
+  threatBanner: $('threatBanner'),
+  navNextMistake: $('navNextMistake'),
   topMovesContainer: $('topMovesContainer'),
   pvLines: $('pvLines'),
   allMovesTable: $('allMovesTable'),
@@ -238,6 +242,7 @@ function jumpToHistoryPly(ply) {
   game = replay;
   board.position(replay.fen());
   setFenInput(replay.fen());
+  updateMaterialBar();
   clearPositionAnalysis();
   clearExplorerUI();
   updateActiveMoveHighlight();
@@ -340,6 +345,12 @@ function updateEvalBar(evalCp) {
 function clearPositionAnalysis() {
   positionAnalysisController?.abort();
   positionAnalysisController = null;
+  threatController?.abort();
+  threatController = null;
+  threatRequestId += 1;
+  currentThreatMove = null;
+  el.threatBanner.hidden = true;
+  el.threatBanner.replaceChildren();
   coachController?.abort();
   coachController = null;
   coachReqId += 1;
@@ -349,6 +360,7 @@ function clearPositionAnalysis() {
   el.applyCoachMoveBtn.hidden = true;
   analysisArrowMoves = [];
   clearMoveArrow();
+  clearSelectedSquare();
   closePromotionPicker();
   invalidateSparring();
   positionAnalysisRequestId += 1;
@@ -385,9 +397,11 @@ function setBoardFlipped(flipped) {
   el.evalBar.classList.toggle('flipped', flipped);
   updateEvalBar(currentEvalCp);
   if (allMovesResult.length > 0) renderBoardBadges(allMovesResult, allMovesResultFen);
-  if (lastHighlight) highlightLastMove(lastHighlight.from, lastHighlight.to, lastHighlight.category);
+  renderSquareOverlays();
   if (coachEnabled && coachCandidates.length > 0) renderCoachCandidate(activeCandidateIdx);
   else if (analysisArrowMoves.length > 0) renderAnalysisArrows();
+  else clearMoveArrow();
+  if (currentThreatMove) renderThreatArrow(currentThreatMove.from, currentThreatMove.to);
 }
 
 // ── On-board eval badges (best move per destination square) ──
@@ -419,19 +433,102 @@ function clearBoardBadges() {
   el.boardBadgeOverlay.replaceChildren();
 }
 
-// ── Last-move square highlighting ──
+// ── Captured pieces & material balance ──
+const START_PIECE_COUNTS = { q: 1, r: 2, b: 2, n: 2, p: 8 };
+const PIECE_VALUES = { q: 9, r: 5, b: 3, n: 3, p: 1 };
+const MATERIAL_ORDER = ['q', 'r', 'b', 'n', 'p'];
+
+function updateMaterialBar() {
+  const counts = {
+    w: { q: 0, r: 0, b: 0, n: 0, p: 0 },
+    b: { q: 0, r: 0, b: 0, n: 0, p: 0 }
+  };
+  let whiteMaterial = 0;
+  let blackMaterial = 0;
+  for (const row of game.board()) {
+    for (const piece of row) {
+      if (!piece || piece.type === 'k') continue;
+      counts[piece.color][piece.type] += 1;
+      if (piece.color === 'w') whiteMaterial += PIECE_VALUES[piece.type];
+      else blackMaterial += PIECE_VALUES[piece.type];
+    }
+  }
+  const capturedText = (lostColor) => MATERIAL_ORDER.map((type) => {
+    const missing = Math.max(0, START_PIECE_COUNTS[type] - counts[lostColor][type]);
+    return PIECE_UNICODE.get(`${lostColor}${type}`).repeat(missing);
+  }).join('');
+
+  const whiteCaptured = capturedText('b');
+  const blackCaptured = capturedText('w');
+  const diff = whiteMaterial - blackMaterial;
+
+  if (!whiteCaptured && !blackCaptured && diff === 0) {
+    el.materialBar.hidden = true;
+    el.materialBar.replaceChildren();
+    return;
+  }
+
+  const sideNode = (label, pieces, advantage) => h('span', { class: 'material-side' },
+    h('span', { class: 'material-label' }, label),
+    pieces ? h('span', { class: 'material-pieces' }, pieces) : null,
+    advantage > 0 ? h('span', { class: 'material-diff' }, `+${advantage}`) : null
+  );
+  el.materialBar.replaceChildren(
+    sideNode('White', whiteCaptured, diff),
+    sideNode('Black', blackCaptured, -diff)
+  );
+  el.materialBar.hidden = false;
+}
+
+// ── Last-move & click-to-move square overlays ──
+let selectedSquare = null;
+let selectedLegalMoves = [];
+
+function renderSquareOverlays() {
+  const nodes = [];
+  if (lastHighlight) {
+    const cls = lastHighlight.category ? `highlight-${lastHighlight.category}` : 'highlight-neutral';
+    for (const sq of [lastHighlight.from, lastHighlight.to]) {
+      const pos = squareToPosition(sq);
+      nodes.push(h('div', { class: `board-square-highlight ${cls}`, style: `left:${pos.left}%;top:${pos.top}%` }));
+    }
+  }
+  if (selectedSquare) {
+    const originPos = squareToPosition(selectedSquare);
+    nodes.push(h('div', { class: 'board-legal-origin', style: `left:${originPos.left}%;top:${originPos.top}%` }));
+    const seenTargets = new Set();
+    for (const move of selectedLegalMoves) {
+      if (seenTargets.has(move.to)) continue;
+      seenTargets.add(move.to);
+      const pos = squareToPosition(move.to);
+      const isCapture = Boolean(move.captured);
+      nodes.push(h('div', {
+        class: isCapture ? 'board-legal-capture' : 'board-legal-dot',
+        dataset: { legalTarget: move.to },
+        style: `left:${pos.left}%;top:${pos.top}%`
+      }));
+    }
+  }
+  el.boardSquareHighlights.replaceChildren(...nodes);
+}
+
+function clearSelectedSquare() {
+  if (!selectedSquare && selectedLegalMoves.length === 0) return;
+  selectedSquare = null;
+  selectedLegalMoves = [];
+  renderSquareOverlays();
+}
+
 function highlightLastMove(from, to, category) {
   lastHighlight = { from, to, category };
-  const cls = category ? `highlight-${category}` : 'highlight-neutral';
-  el.boardSquareHighlights.replaceChildren(...[from, to].map((sq) => {
-    const pos = squareToPosition(sq);
-    return h('div', { class: `board-square-highlight ${cls}`, style: `left:${pos.left}%;top:${pos.top}%` });
-  }));
+  renderSquareOverlays();
 }
 
 function clearSquareHighlights() {
   lastHighlight = null;
-  el.boardSquareHighlights.replaceChildren();
+  selectedSquare = null;
+  selectedLegalMoves = [];
+  renderSquareOverlays();
 }
 
 // ── SVG Move Arrows (Coach Mode) ──
@@ -488,6 +585,29 @@ function renderAnalysisArrows() {
   // Lower-ranked arrows first so the best move is drawn on top.
   analysisArrowMoves.slice(0, 3).map((move, i) => [move, i + 1]).reverse()
     .forEach(([move, rank]) => renderMoveArrow(move.uci.slice(0, 2), move.uci.slice(2, 4), rank));
+  if (currentThreatMove) renderThreatArrow(currentThreatMove.from, currentThreatMove.to);
+}
+
+let threatController = null;
+let threatRequestId = 0;
+let currentThreatMove = null;
+
+function renderThreatArrow(from, to) {
+  if (!from || !to) return;
+  const start = squareToCenterCoords(from);
+  const end = squareToCenterCoords(to);
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist === 0) return;
+  const shorten = 3.2;
+  const targetX = end.x - (dx / dist) * shorten;
+  const targetY = end.y - (dy / dist) * shorten;
+  el.boardArrowOverlay.appendChild(svgEl('path', {
+    d: `M ${start.x} ${start.y} L ${targetX} ${targetY}`,
+    class: 'threat-arrow-path',
+    'marker-end': 'url(#threatArrowHead)'
+  }));
 }
 
 // ── Coach State & Multi-PV Analysis ──
@@ -752,11 +872,27 @@ function renderMoves() {
   });
   el.moveList.replaceChildren(...rows);
   updateActiveMoveHighlight();
+  updateMaterialBar();
   setFenInput(game.fen());
   saveSession();
 }
 
 // ── Board event handlers ──
+function toggleSelectedSquare(square) {
+  if (selectedSquare === square) {
+    clearSelectedSquare();
+    return;
+  }
+  const piece = game.get(square);
+  if (piece && piece.color === game.turn()) {
+    selectedSquare = square;
+    selectedLegalMoves = game.moves({ square, verbose: true });
+    renderSquareOverlays();
+  } else {
+    clearSelectedSquare();
+  }
+}
+
 function onDragStart(_source, piece) {
   if (game.isGameOver()) return false;
   if (sparringActive && (isEngineThinking || game.turn() !== sparringPlayerColor)) return false;
@@ -764,7 +900,29 @@ function onDragStart(_source, piece) {
   return piece[0] === game.turn();
 }
 
+function onBoardSquareClick(event) {
+  const squareEl = event.target.closest('[data-square]');
+  if (!squareEl) return;
+  const square = squareEl.dataset.square;
+  if (!square || game.isGameOver()) { clearSelectedSquare(); return; }
+  if (sparringActive && (isEngineThinking || game.turn() !== sparringPlayerColor)) { clearSelectedSquare(); return; }
+
+  if (selectedSquare && selectedLegalMoves.some((m) => m.to === square)) {
+    const from = selectedSquare;
+    clearSelectedSquare();
+    const result = onDrop(from, square);
+    if (result !== 'snapback') board.position(game.fen());
+    return;
+  }
+  toggleSelectedSquare(square);
+}
+
 function onDrop(source, target) {
+  if (source === target) {
+    toggleSelectedSquare(source);
+    return 'snapback';
+  }
+  clearSelectedSquare();
   if (puzzleActive()) return handlePuzzleDrop(source, target);
   if (sparringActive && (isEngineThinking || game.turn() !== sparringPlayerColor)) return 'snapback';
 
@@ -1017,6 +1175,78 @@ function evalPill(whiteEval, extraClass = '') {
   return h('span', { class: `pv-eval ${whiteEval >= 0 ? 'white-advantage' : 'black-advantage'} ${extraClass}`.trim() }, formatEval(whiteEval));
 }
 
+function renderPositionLines(fen, data) {
+  if (!data.topMoves || data.topMoves.length === 0) {
+    updateEvalBar(toWhiteRelativeEval(data.bestEvalCp ?? 0, fen));
+    el.topMovesContainer.replaceChildren(placeholder(game.isGameOver() ? gameOverText() : 'The engine found no legal moves.'));
+    el.pvLines.replaceChildren();
+    return;
+  }
+
+  updateEvalBar(toWhiteRelativeEval(data.bestEvalCp, fen));
+  analysisArrowMoves = data.topMoves;
+  renderAnalysisArrows();
+  el.topMovesContainer.replaceChildren(h('div', { class: 'top-moves-summary' },
+    data.topMoves.map((m) => h('span', { class: 'top-move-chip' },
+      sanForUci(fen, m.uci), evalPill(toWhiteRelativeEval(m.evalCp, fen))))));
+
+  el.pvLines.replaceChildren(...data.topMoves.map((m, i) => {
+    const parts = pvToSan(fen, m.pv);
+    return h('button', {
+      type: 'button',
+      class: 'pv-line',
+      title: 'Play the first move of this line',
+      onclick: () => playUci(m.uci)
+    },
+    h('span', { class: 'pv-rank' }, `${i + 1}`),
+    evalPill(toWhiteRelativeEval(m.evalCp, fen)),
+    h('span', { class: 'pv-moves' }, parts.flatMap((p, j) => [
+      p.number ? h('span', { class: 'pv-num' }, `${p.number} `) : null,
+      h('span', { class: j === 0 ? 'pv-first' : null }, p.san),
+      ' '
+    ])));
+  }));
+}
+
+async function streamPositionAnalysis(body, signal, onPartial) {
+  const res = await fetch('/api/analyze/position', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal
+  });
+  const contentType = res.headers.get('content-type') || '';
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  if (!contentType.includes('text/event-stream') || !res.body) {
+    return res.json();
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('The analysis stream ended before finishing. Try again.');
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        const line = block.split('\n').find((entry) => entry.startsWith('data: '));
+        if (!line) continue;
+        const msg = JSON.parse(line.slice(6));
+        if (msg.type === 'partial') onPartial?.(msg.result, msg.depth, msg.targetDepth);
+        else if (msg.type === 'final') return msg.result;
+        else if (msg.type === 'error') throw new Error(msg.error || 'Analysis failed.');
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 // ── Position Analysis ──
 async function analyzePosition() {
   const requestId = ++positionAnalysisRequestId;
@@ -1030,47 +1260,81 @@ async function analyzePosition() {
   el.topMovesContainer.replaceChildren(placeholder(`Analyzing to depth ${depth}…`));
   el.pvLines.replaceChildren();
   try {
-    const data = await postJson('/api/analyze/position', { fen, settings: { depth, multiPv } }, controller.signal);
+    const data = await streamPositionAnalysis(
+      { fen, settings: { depth, multiPv }, stream: true },
+      controller.signal,
+      (partial, completedDepth, targetDepth) => {
+        if (requestId !== positionAnalysisRequestId || game.fen() !== fen) return;
+        renderPositionLines(fen, partial);
+        setEngineStatus(`Analyzing… depth ${completedDepth}/${targetDepth}`, 'active');
+      }
+    );
     if (requestId !== positionAnalysisRequestId || game.fen() !== fen) return;
-
-    if (!data.topMoves || data.topMoves.length === 0) {
-      updateEvalBar(toWhiteRelativeEval(data.bestEvalCp ?? 0, fen));
-      el.topMovesContainer.replaceChildren(placeholder(game.isGameOver() ? gameOverText() : 'The engine found no legal moves.'));
-      setEngineStatus('Analysis complete', 'idle');
-      return;
-    }
-
-    updateEvalBar(toWhiteRelativeEval(data.bestEvalCp, fen));
-    analysisArrowMoves = data.topMoves;
-    renderAnalysisArrows();
-    el.topMovesContainer.replaceChildren(h('div', { class: 'top-moves-summary' },
-      data.topMoves.map((m) => h('span', { class: 'top-move-chip' },
-        sanForUci(fen, m.uci), evalPill(toWhiteRelativeEval(m.evalCp, fen))))));
-
-    el.pvLines.replaceChildren(...data.topMoves.map((m, i) => {
-      const parts = pvToSan(fen, m.pv);
-      return h('button', {
-        type: 'button',
-        class: 'pv-line',
-        title: 'Play the first move of this line',
-        onclick: () => playUci(m.uci)
-      },
-      h('span', { class: 'pv-rank' }, `${i + 1}`),
-      evalPill(toWhiteRelativeEval(m.evalCp, fen)),
-      h('span', { class: 'pv-moves' }, parts.flatMap((p, j) => [
-        p.number ? h('span', { class: 'pv-num' }, `${p.number} `) : null,
-        h('span', { class: j === 0 ? 'pv-first' : null }, p.san),
-        ' '
-      ])));
-    }));
-
+    renderPositionLines(fen, data);
     setEngineStatus(`Analysis complete · depth ${depth}`, 'idle');
   } catch (error) {
-    if (requestId !== positionAnalysisRequestId || game.fen() !== fen) return;
+    if (error.name === 'AbortError' || requestId !== positionAnalysisRequestId || game.fen() !== fen) return;
     el.topMovesContainer.replaceChildren(errorBox(error.message));
     setEngineStatus('Analysis failed', 'error');
   } finally {
     if (positionAnalysisController === controller) positionAnalysisController = null;
+  }
+}
+
+// ── Opponent Threat Detection (null-move check) ──
+function flippedTurnFen(fen) {
+  const fields = fen.split(' ');
+  fields[1] = fields[1] === 'w' ? 'b' : 'w';
+  fields[3] = '-';
+  return fields.join(' ');
+}
+
+async function showThreat() {
+  const requestId = ++threatRequestId;
+  threatController?.abort();
+  const controller = new AbortController();
+  threatController = controller;
+  const fen = game.fen();
+  currentThreatMove = null;
+  if (game.isGameOver()) {
+    el.threatBanner.replaceChildren(h('span', {}, 'Game is already over — no threat to check.'));
+    el.threatBanner.hidden = false;
+    return;
+  }
+  if (game.inCheck()) {
+    el.threatBanner.replaceChildren(h('span', {}, 'You are currently in check — address the check first.'));
+    el.threatBanner.hidden = false;
+    return;
+  }
+  const oppFen = flippedTurnFen(fen);
+  const oppName = game.turn() === 'w' ? 'Black' : 'White';
+  el.threatBanner.replaceChildren(h('span', {}, `Checking ${oppName}’s threat…`));
+  el.threatBanner.hidden = false;
+  try {
+    const data = await postJson('/api/analyze/position', { fen: oppFen, settings: { depth: 10, multiPv: 1 } }, controller.signal);
+    if (requestId !== threatRequestId || game.fen() !== fen) return;
+    const best = data.topMoves?.[0];
+    if (!best?.uci) {
+      el.threatBanner.replaceChildren(h('span', {}, `No immediate threat found for ${oppName}.`));
+      return;
+    }
+    const san = sanForUci(oppFen, best.uci);
+    const whiteEval = toWhiteRelativeEval(best.evalCp, oppFen);
+    currentThreatMove = { from: best.uci.slice(0, 2), to: best.uci.slice(2, 4), uci: best.uci };
+    if (!coachEnabled && analysisArrowMoves.length > 0) renderAnalysisArrows();
+    else {
+      if (!coachEnabled) clearMoveArrow();
+      renderThreatArrow(currentThreatMove.from, currentThreatMove.to);
+    }
+    el.threatBanner.replaceChildren(
+      h('span', {}, `${oppName} threatens `, h('strong', {}, san), ' if left unanswered'),
+      evalPill(whiteEval)
+    );
+  } catch (error) {
+    if (error.name === 'AbortError' || requestId !== threatRequestId || game.fen() !== fen) return;
+    el.threatBanner.replaceChildren(h('span', {}, `Could not check threat: ${error.message}`));
+  } finally {
+    if (threatController === controller) threatController = null;
   }
 }
 
@@ -1463,6 +1727,7 @@ function clearGameReview() {
   el.gameMoveList.replaceChildren();
   el.gameMoveDetail.hidden = true;
   el.gameMoveDetail.replaceChildren();
+  el.navNextMistake.disabled = true;
 }
 
 async function analyzeGame() {
@@ -1631,6 +1896,18 @@ function renderGameMoveList(data) {
   });
   el.gameMoveList.replaceChildren(...rows);
   el.gameMoveList.hidden = false;
+  el.navNextMistake.disabled = !data.plies.some((p) => p && p.deltaCp >= 150);
+}
+
+function jumpToNextMistake() {
+  if (!gameReviewData) return;
+  const mistakePlies = [];
+  gameReviewData.plies.forEach((p, i) => {
+    if (p && p.deltaCp >= 150) mistakePlies.push(i);
+  });
+  if (mistakePlies.length === 0) return;
+  const next = mistakePlies.find((i) => i > gameReviewPly) ?? mistakePlies[0];
+  navigateToGamePly(next);
 }
 
 function navigateToGamePly(ply) {
@@ -2013,6 +2290,10 @@ function handleKeyboardShortcut(event) {
   } else if (key === 'z' && !event.shiftKey) {
     event.preventDefault();
     $('undoBtn').click();
+  } else if (key === 'x') {
+    event.preventDefault();
+    activateTab('analyze');
+    void showThreat();
   } else if (event.code === 'Space' && event.target.tagName !== 'BUTTON') {
     if (!currentCoachMove) return;
     event.preventDefault();
@@ -2106,6 +2387,8 @@ function bindUI() {
   bindPromotionPicker();
 
   $('analyzePositionBtn').addEventListener('click', analyzePosition);
+  el.threatBtn.addEventListener('click', showThreat);
+  $('board').addEventListener('click', onBoardSquareClick);
   $('analyzeAllMovesBtn').addEventListener('click', runAllMoves);
   $('analyzeGameBtn').addEventListener('click', analyzeGame);
   el.puzzleStartBtn.addEventListener('click', () => (puzzleSession ? startPuzzle(puzzleSession.puzzle) : nextPuzzle()));
@@ -2127,6 +2410,7 @@ function bindUI() {
   $('navLast').addEventListener('click', () => {
     if (gameReviewData) navigateToGamePly(gameReviewData.plies.length - 1);
   });
+  el.navNextMistake.addEventListener('click', jumpToNextMistake);
 
   el.filterPiece.addEventListener('change', applyExplorerFilters);
   el.sortMoves.addEventListener('change', applyExplorerFilters);

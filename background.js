@@ -1,4 +1,5 @@
 const requests = new Map();
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost'];
 
 // Only forward settings the overlay offers; anything else falls back to the fast default.
 function engineSettings(settings) {
@@ -24,7 +25,7 @@ function playSettings(play) {
 
 function localPort(endpoint) {
   const url = new URL(endpoint);
-  if (url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname)
+  if (url.protocol === 'http:' && LOOPBACK_HOSTS.includes(url.hostname)
     && !url.username && !url.password && url.pathname === '/api/analyze/position' && !url.search && !url.hash) {
     return Number(url.port || 80);
   }
@@ -35,14 +36,18 @@ function fetchEngine(port, body, signal, play = false) {
   const url = new URL('http://127.0.0.1/api/analyze/position');
   url.port = String(port);
   if (play) url.pathname = '/api/play/move';
-  return fetch(url, {
-    redirect: 'error',
-    credentials: 'omit',
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal
-  });
+  // Enforce the destination allowlist at the privileged fetch boundary as well.
+  if (LOOPBACK_HOSTS.includes(url.hostname)) {
+    return fetch(url, {
+      redirect: 'error',
+      credentials: 'omit',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal
+    });
+  }
+  throw new Error('Only the local PawnForge analysis endpoint is allowed.');
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

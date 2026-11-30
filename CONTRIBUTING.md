@@ -24,6 +24,7 @@ Do not rename `PR checks` without updating the live ruleset.
 | JavaScript lint and extension | Node syntax, ESLint recommended rules, Manifest V3 metadata and referenced files, and actionlint workflow validation |
 | Node 22 tests / Node 24 tests | Worker recovery, cancellation, job deadlines, and queue limits |
 | Browser and extension | Chromium UI regressions, real Stockfish API workflows, extension loading and relay boundaries, keyboard controls, and mobile layout |
+| Vendored Stockfish | `engine/Stockfish` builds, its bench signature matches upstream (`STOCKFISH_BENCH` in `ci.yml`), and perft move counts are correct |
 | Swift build | The macOS launcher compiles with warnings treated as errors |
 | Dependency audit | Installed npm dependencies have no known high or critical vulnerabilities |
 | Dependency review | PR dependency changes introduce no known high or critical vulnerabilities |
@@ -33,9 +34,11 @@ CodeQL runs separately through `.github/workflows/codeql.yml`, including a weekl
 Its Swift job explicitly builds `macos/`; JavaScript, Actions, and C++ use analysis without a build.
 Default setup is disabled to avoid duplicate scans and ambiguous Swift autobuild detection.
 Codacy, CodeFactor, and CommitCheck also report separately.
+CodeFactor excludes the upstream source under `engine/Stockfish/**`. CodeQL scans the vendored C++ code.
 Application linting excludes vendored Stockfish and generated output.
 The browser suite uses a system-installed Stockfish in Linux CI and pinned test copies of frontend libraries.
-It is an integration check, not a rebuild or exhaustive validation of the vendored C++ engine.
+It is an integration check; the Vendored Stockfish job covers the vendored C++ engine.
+When syncing `engine/Stockfish`, set `STOCKFISH_BENCH` to the `Bench:` value of the newest upstream commit that has one.
 Native menu interaction and compatibility with third-party chess sites remain manual checks.
 
 CI uses commit-pinned actions and read-only repository permissions except for CodeQL result uploads.

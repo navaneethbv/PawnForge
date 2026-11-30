@@ -11,6 +11,8 @@ async function load(page) {
   await expect(page.locator('#board img')).toHaveCount(32);
 }
 async function drag(page, from, to) {
+  // chessboard.js animates moves with floating pieces on <body>; a press that lands on one never starts a drag.
+  await expect(page.locator('body > img:visible')).toHaveCount(0);
   await page.locator('#board').evaluate(el => el.scrollIntoView({ block: 'center' }));
   const a = await page.locator(`#board .square-${from}`).boundingBox();
   const b = await page.locator(`#board .square-${to}`).boundingBox();

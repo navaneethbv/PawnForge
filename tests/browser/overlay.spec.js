@@ -778,3 +778,87 @@ test('detects a change exposed only through the extension FEN relay on an idle b
   await page.evaluate((fen) => { window.relayFen = fen; }, nextFen);
   await expect.poll(() => page.evaluate(() => window.analyzedFens.at(-1))).toBe(nextFen);
 });
+
+test('draws a board move arrow, eval bar, and promotion label for suggested moves', async ({ page }) => {
+  await chessComFixture(page);
+  await page.route('**/api/analyze/position', route => route.fulfill({
+    json: {
+      topMoves: [
+        { uci: 'e7e8n', evalCp: 420, pv: 'e7e8n g8f6' },
+        { uci: 'd2d4', evalCp: 120, pv: 'd2d4' }
+      ]
+    }
+  }));
+  await injectOverlay(page);
+  await page.locator('#pawnforge-fen').fill('4k3/4P3/8/8/8/8/3P4/4K3 w - - 0 1');
+  await page.locator('#pawnforge-use-fen').click();
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('E7 ➜ E8=N');
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('promote to knight');
+  await expect(page.locator('#pawnforge-eval-bar')).toBeVisible();
+  await expect(page.locator('#pawnforge-eval-bar-label')).toHaveText('+4.20');
+  await expect(page.locator('[data-pawnforge-pointer="arrow"] line')).toHaveCount(1);
+  await expect(page.locator('[data-pawnforge-pointer="arrow"] polygon')).toHaveCount(1);
+});
+
+test('supports keyboard shortcuts, quick actions, and preserves user-selected line while streaming', async ({ page }) => {
+  await page.setContent('<!doctype html><body></body>');
+  await page.evaluate(() => {
+    const encoder = new TextEncoder();
+    const send = (controller, event) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+    window.openedUrls = [];
+    window.open = (url) => { window.openedUrls.push(url); return null; };
+    window.fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        send(controller, {
+          type: 'partial',
+          depth: 6,
+          targetDepth: 12,
+          result: {
+            topMoves: [
+              { uci: 'e2e4', evalCp: 30, pv: 'e2e4 e7e5' },
+              { uci: 'd2d4', evalCp: 20, pv: 'd2d4 d7d5' }
+            ]
+          }
+        });
+        window.finishStream = () => {
+          send(controller, {
+            type: 'final',
+            result: {
+              topMoves: [
+                { uci: 'e2e4', evalCp: 35, pv: 'e2e4 e7e5' },
+                { uci: 'd2d4', evalCp: 25, pv: 'd2d4 d7d5' }
+              ]
+            }
+          });
+          controller.close();
+        };
+      }
+    }), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  await injectOverlay(page);
+  await page.locator('#pawnforge-fen').fill(fen);
+  await page.locator('#pawnforge-use-fen').click();
+  await expect(page.locator('#pawnforge-hud-candidates button')).toHaveCount(2);
+
+  // Select #2 via Alt+2 and verify it stays selected after the final streaming result arrives.
+  await page.locator('#pawnforge-fen').blur();
+  await page.keyboard.press('Alt+2');
+  await expect(page.locator('#pawnforge-hud-candidates button').nth(1)).toHaveClass(/active/);
+  await page.evaluate(() => window.finishStream());
+  await expect(page.locator('#pawnforge-hint')).toContainText('Source: manual FEN');
+  await expect(page.locator('#pawnforge-hud-candidates button').nth(1)).toHaveClass(/active/);
+
+  // Open in App passes the current FEN as a query parameter to the local PawnForge URL.
+  await page.locator('#pawnforge-open-app').click();
+  const opened = await page.evaluate(() => window.openedUrls.at(-1));
+  expect(new URL(opened).searchParams.get('fen')).toBe(fen);
+
+  // Alt+M minimizes and expands; Alt+P toggles Coach off and on.
+  await page.keyboard.press('Alt+m');
+  await expect(page.locator('#pawnforge-hud')).toHaveClass(/pawnforge-minimized/);
+  await page.keyboard.press('Alt+m');
+  await expect(page.locator('#pawnforge-hud')).not.toHaveClass(/pawnforge-minimized/);
+  await page.keyboard.press('Alt+p');
+  await expect(page.locator('#pawnforge-coach-switch')).not.toBeChecked();
+});

@@ -34,6 +34,38 @@ test('valid FEN updates both board and game; invalid drags snap back', async ({ 
   expect(errors).toEqual([]);
 });
 
+test('opens the overlay position in Move Explorer with a separate saved history', async ({ page, context }) => {
+  await load(page);
+  await page.locator('#fenInput').fill(afterE4);
+  await page.locator('#loadFenBtn').click();
+  await expect(page.locator('#board .square-e4 img')).toHaveCount(1);
+
+  const fen = 'rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3';
+  await page.addScriptTag({ content: await readFile('overlay.js', 'utf8') });
+  await page.locator('#pawnforge-endpoint').fill('http://127.0.0.1:4189/api/analyze/position');
+  await page.locator('#pawnforge-save-endpoint').click();
+  await page.locator('#pawnforge-fen').fill(fen);
+  await page.locator('#pawnforge-use-fen').click();
+
+  const opening = context.waitForEvent('page');
+  await page.getByRole('button', { name: 'Open in PawnForge' }).click();
+  const opened = await opening;
+  await expect(opened.locator('#fenInput')).toHaveValue(fen);
+  await expect(opened.locator('[data-tab="explorer"]')).toHaveAttribute('aria-selected', 'true');
+  expect(new URL(opened.url()).search).toBe('');
+  expect(await opened.evaluate(() => window.opener === null)).toBe(true);
+
+  const moved = new Chess(fen);
+  moved.move('exd6');
+  await drag(opened, 'e5', 'd6');
+  await expect(opened.locator('#fenInput')).toHaveValue(moved.fen());
+  await opened.reload();
+  await expect(opened.locator('#fenInput')).toHaveValue(moved.fen());
+  await opened.close();
+  await page.reload();
+  await expect(page.locator('#fenInput')).toHaveValue(afterE4);
+});
+
 test('history replay preserves the move sequence used for opening detection', async ({ page }) => {
   await load(page);
   await drag(page, 'e2', 'e4');

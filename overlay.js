@@ -55,6 +55,11 @@
   let botGameDetected = false;
   let minimized = false;
   let lastPositionKey = '';
+  let manualFen = null;
+  let failedAnalysis = null;
+  let selectedMove = null;
+  let hudPosition = null;
+  let hudSizeObserver = null;
   let activeCandidates = [];
   let currentSnapshot = null;
   let pointerMove = null;
@@ -98,18 +103,23 @@
   const BOARD_SETTLE_MS = 60;
   const IDLE_POSITION_READ_MS = 750;
   // Board piece elements; lichess's drag "ghost" copy of a piece is not on the board.
-  const PIECE_SELECTOR = '.piece:not(.ghost), piece:not(.ghost), [data-piece]:not(.ghost), [data-color][data-type]:not(.ghost)';
+  const PIECE_SELECTOR = '.piece:not(.ghost), piece:not(.ghost), [data-piece]:not(.ghost), [data-color][data-type]:not(.ghost), .ct-board-squares > .ct-pieceClass';
   const POSITION_STABILITY_MS = 80;
+  const INITIAL_RETRY_MS = 1000;
+  const MAX_RETRY_MS = 8000;
 
   const style = document.createElement('style');
   style.id = 'pawnforge-style';
   style.textContent = `
     #pawnforge-hud {
       position: fixed;
-      right: 24px;
-      bottom: 24px;
+      right: 16px;
+      bottom: 16px;
       z-index: 2147483646;
       width: min(360px, calc(100vw - 32px));
+      max-height: calc(100dvh - 32px);
+      display: flex;
+      flex-direction: column;
       box-sizing: border-box;
       padding: 14px;
       border: 1px solid rgba(34, 197, 94, 0.45);
@@ -175,7 +185,7 @@
     }
     .pawnforge-toggle input:checked + .pawnforge-slider { background: #16a34a; }
     .pawnforge-toggle input:checked + .pawnforge-slider::before { transform: translateX(13px); }
-    #pawnforge-hud-body { color: #94a3b8; }
+    #pawnforge-hud-body { color: #94a3b8; overflow-y: auto; }
     #pawnforge-hud-msg { min-height: 34px; }
     #pawnforge-hud-body > label { display: block; margin-top: 4px; }
     #pawnforge-verdict:empty { display: none; }
@@ -238,6 +248,9 @@
       color: #fff;
       outline: none;
     }
+    .pawnforge-candidate-pill:focus-visible { outline: 2px solid #86efac; outline-offset: -2px; }
+    .pawnforge-position-actions { flex-wrap: wrap; }
+    #pawnforge-copy-status { margin-top: 0; }
     .pawnforge-hint { margin-top: 8px; color: #94a3b8; font-size: 11px; }
     .pawnforge-move-tag {
       display: inline-block;
@@ -256,6 +269,34 @@
       background: rgba(255, 255, 255, 0.1);
       color: #f1f5f9;
       font-weight: 600;
+    }
+    .pawnforge-eval-bar {
+      position: relative;
+      height: 14px;
+      margin-bottom: 8px;
+      border-radius: 7px;
+      overflow: hidden;
+      background: #1e293b;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+    }
+    .pawnforge-eval-fill {
+      height: 100%;
+      width: 50%;
+      background: linear-gradient(90deg, #f8fafc, #e2e8f0);
+      transition: width 180ms ease;
+    }
+    .pawnforge-eval-bar-label {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: #0f172a;
+      text-shadow: 0 0 4px rgba(248, 250, 252, 0.9), 0 0 2px rgba(248, 250, 252, 0.9);
+      pointer-events: none;
     }
     .pawnforge-candidate-list { display: flex; flex-direction: column; gap: 4px; margin-top: 9px; }
     .pawnforge-candidate-pill {
@@ -310,6 +351,10 @@
       background: rgba(239, 68, 68, 0.38);
       box-shadow: 0 0 18px rgba(239, 68, 68, 0.9), inset 0 0 12px rgba(239, 68, 68, 0.34);
     }
+    .pawnforge-pointer-arrow {
+      overflow: visible;
+      filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.65));
+    }
     .pawnforge-piece-origin {
       border: 3px dashed #38bdf8;
       border-radius: 8px;
@@ -363,6 +408,10 @@
     </div>
     <div id="pawnforge-hud-body">
       <div id="pawnforge-verdict" role="status" aria-live="polite"></div>
+      <div id="pawnforge-eval-bar" class="pawnforge-eval-bar" hidden aria-label="Position evaluation bar">
+        <div id="pawnforge-eval-fill" class="pawnforge-eval-fill"></div>
+        <span id="pawnforge-eval-bar-label" class="pawnforge-eval-bar-label"></span>
+      </div>
       <div id="pawnforge-hud-msg" role="status" aria-live="polite">Looking for a chess position...</div>
       <label><input id="pawnforge-approximate" type="checkbox" /> Analyze approximate DOM position (special move rights unknown)</label>
       <label title="Suggest a move that gives up some advantage (an inaccuracy), never a mistake or blunder"><input id="pawnforge-weaker" type="checkbox" /> Suggest weaker moves</label>
@@ -417,7 +466,13 @@
       <div class="pawnforge-control-row">
         <label for="pawnforge-fen">FEN</label>
         <input id="pawnforge-fen" type="text" autocomplete="off" spellcheck="false" placeholder="Optional position FEN" aria-label="Optional position FEN" />
-        <button id="pawnforge-use-fen" type="button">Use</button>
+        <button id="pawnforge-use-fen" type="button">Use FEN</button>
+      </div>
+      <div class="pawnforge-control-row pawnforge-position-actions">
+        <button id="pawnforge-live-board" type="button" hidden>Follow board</button>
+        <button id="pawnforge-copy-fen" type="button" disabled>Copy FEN</button>
+        <button id="pawnforge-open-position" type="button" disabled>Open in PawnForge</button>
+        <span class="pawnforge-hint" id="pawnforge-copy-status" role="status"></span>
       </div>
       <div class="pawnforge-control-row">
         <label for="pawnforge-endpoint">API</label>
@@ -432,12 +487,19 @@
   const switchEl = hud.querySelector('#pawnforge-coach-switch');
   const msgEl = hud.querySelector('#pawnforge-hud-msg');
   const verdictEl = hud.querySelector('#pawnforge-verdict');
+  const evalBarEl = hud.querySelector('#pawnforge-eval-bar');
+  const evalFillEl = hud.querySelector('#pawnforge-eval-fill');
+  const evalBarLabelEl = hud.querySelector('#pawnforge-eval-bar-label');
   const candidateEl = hud.querySelector('#pawnforge-hud-candidates');
   const sideEl = hud.querySelector('#pawnforge-side');
   const depthEl = hud.querySelector('#pawnforge-depth');
   const fenEl = hud.querySelector('#pawnforge-fen');
   const analyzeEl = hud.querySelector('#pawnforge-analyze');
   const useFenEl = hud.querySelector('#pawnforge-use-fen');
+  const liveBoardEl = hud.querySelector('#pawnforge-live-board');
+  const copyFenEl = hud.querySelector('#pawnforge-copy-fen');
+  const openPositionEl = hud.querySelector('#pawnforge-open-position');
+  const copyStatusEl = hud.querySelector('#pawnforge-copy-status');
   const endpointEl = hud.querySelector('#pawnforge-endpoint');
   const saveEndpointEl = hud.querySelector('#pawnforge-save-endpoint');
   const hintEl = hud.querySelector('#pawnforge-hint');
@@ -474,8 +536,14 @@
   }
 
   function clearAnalysisUi() {
+    selectedMove = null;
     activeCandidates = [];
+    const exactPositionAvailable = active && currentSnapshot?.fen && !currentSnapshot.approximate;
+    copyFenEl.disabled = !exactPositionAvailable;
+    openPositionEl.disabled = !exactPositionAvailable;
+    copyStatusEl.textContent = '';
     candidateEl.replaceChildren();
+    evalBarEl.hidden = true;
     miniSummaryEl.textContent = '';
     removePointers();
     clearVerdict();
@@ -528,6 +596,8 @@
   }
 
   function boardOrientation(board) {
+    const flipped = board?.closest('.ct-board-squares')?.closest('chess-board')?.getAttribute('flipped');
+    if (flipped && flipped !== 'false') return 'black';
     const elements = [board, board?.parentElement, board?.parentElement?.parentElement];
     const attributes = elements.flatMap((element) => [
       element?.getAttribute?.('data-orientation') || '',
@@ -550,6 +620,7 @@
       'chess-board',
       'cg-board',
       '.cg-board',
+      '.ct-board-squares',
       '[data-board]',
       '[role="grid"]',
       '[class*="chessboard" i]',
@@ -588,7 +659,8 @@
       element.getAttribute?.('data-color'),
       element.getAttribute?.('data-type'),
       classText(element)
-    ].filter(Boolean).join(' ').toLowerCase();
+    ].filter(Boolean).join(' ').toLowerCase()
+      .replace(/\bct-piece-(white|black)(?=pawn|knight|bishop|rook|queen|king)/, '$1 ');
     const compact = text.match(/(?:^|\s)([wb])([pnbrqk])(?:\s|$)/);
     if (compact) return compact[1] === 'w' ? compact[2].toUpperCase() : compact[2];
     const type = text.match(/\b(pawn|knight|bishop|rook|queen|king)\b/);
@@ -681,8 +753,10 @@
   }
 
   function sideFromMoveListText() {
+    const containers = [...document.querySelectorAll('l4x, .moves, .move-list, .tview2, [class*="move-list" i], [class*="moves" i]')];
+    const scope = containers.length ? containers.flatMap((container) => [...container.querySelectorAll('*')]) : [...document.querySelectorAll('body *')];
     const rows = [];
-    for (const element of document.querySelectorAll('body *')) {
+    for (const element of scope) {
       const text = moveRowText(element.textContent);
       if (!/^\d+\.\s*\S+(?:\s+\S+)?$/.test(text)) continue;
       rows.push(text);
@@ -747,6 +821,7 @@
     const detectors = [
       [() => manualSideFor(rows.join('/')), 'chosen manually'],
       [() => sideFromDom(board), 'board attributes'],
+      [() => sideFromChessTempo(board), 'turn marker'],
       [sideFromSelectedPly, 'move list'],
       [() => sideFromLastMoveHighlight(board, squares), 'last-move highlight'],
       [sideFromRunningClock, 'running clock'],
@@ -757,6 +832,14 @@
       if (side) return { fen: `${rows.join('/')} ${side} - - 0 1`, board, source: 'approximate visible board', approximate: true, sideSource };
     }
     return { board, sideUnknown: true };
+  }
+
+  function sideFromChessTempo(board) {
+    const holder = board.element.closest('.ct-board-inner-holder');
+    const marker = holder?.querySelector(':scope > .ct-board-to-move-marker');
+    if (marker?.classList.contains('ct-board-to-move-marker-white')) return 'w';
+    if (marker?.classList.contains('ct-board-to-move-marker-black')) return 'b';
+    return null;
   }
 
   // A manual side applies to the position it was chosen for; once a move changes the board,
@@ -840,7 +923,6 @@
   }
 
   async function detectCurrentPosition() {
-    const manualFen = normaliseFen(fenEl.value);
     if (manualFen) return { fen: manualFen, source: 'manual FEN', board: findBoardModel() };
     const pageFen = await readPageFen();
     if (pageFen) {
@@ -887,6 +969,57 @@
     }
   }
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function updateMoveArrow(arrowSvg, board, origin, target) {
+    if (!arrowSvg || !origin || !target) return;
+    const width = Math.max(1, board.rect.width);
+    const height = Math.max(1, board.rect.height);
+    arrowSvg.style.left = `${board.rect.left}px`;
+    arrowSvg.style.top = `${board.rect.top}px`;
+    arrowSvg.style.width = `${width}px`;
+    arrowSvg.style.height = `${height}px`;
+    arrowSvg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+
+    const x1 = origin.left - board.rect.left + origin.width / 2;
+    const y1 = origin.top - board.rect.top + origin.height / 2;
+    const x2 = target.left - board.rect.left + target.width / 2;
+    const y2 = target.top - board.rect.top + target.height / 2;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const distance = Math.hypot(dx, dy);
+    if (distance < 4) { arrowSvg.replaceChildren(); return; }
+
+    const ux = dx / distance;
+    const uy = dy / distance;
+    const squareSize = Math.min(origin.width, origin.height);
+    const headLen = Math.max(10, Math.min(squareSize * 0.42, distance * 0.45));
+    const headWidth = headLen * 0.78;
+    const shaftWidth = Math.max(4, squareSize * 0.16);
+    const startOffset = Math.min(squareSize * 0.22, distance * 0.2);
+    const sx = x1 + ux * startOffset;
+    const sy = y1 + uy * startOffset;
+    const bx = x2 - ux * headLen;
+    const by = y2 - uy * headLen;
+    const px = -uy * (headWidth / 2);
+    const py = ux * (headWidth / 2);
+
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', sx.toFixed(1));
+    line.setAttribute('y1', sy.toFixed(1));
+    line.setAttribute('x2', bx.toFixed(1));
+    line.setAttribute('y2', by.toFixed(1));
+    line.setAttribute('stroke', 'rgba(239, 68, 68, 0.85)');
+    line.setAttribute('stroke-width', shaftWidth.toFixed(1));
+    line.setAttribute('stroke-linecap', 'round');
+
+    const head = document.createElementNS(SVG_NS, 'polygon');
+    head.setAttribute('points', `${x2.toFixed(1)},${y2.toFixed(1)} ${(bx + px).toFixed(1)},${(by + py).toFixed(1)} ${(bx - px).toFixed(1)},${(by - py).toFixed(1)}`);
+    head.setAttribute('fill', 'rgba(239, 68, 68, 0.92)');
+
+    arrowSvg.replaceChildren(line, head);
+  }
+
   function updatePointerPositions() {
     const element = currentSnapshot?.board?.element;
     const hasPointers = pointerMove || verdictMarker;
@@ -901,11 +1034,12 @@
     if (!pointerMove) return;
     const origin = squareRect(board, pointerMove.from);
     const target = squareRect(board, pointerMove.to);
-    const [originEl, targetEl] = pointerElements;
+    const [originEl, targetEl, arrowEl] = pointerElements;
     for (const [el, rect] of [[originEl, origin], [targetEl, target]]) {
       if (!el || !rect) continue;
       placeOnSquare(el, rect);
     }
+    updateMoveArrow(arrowEl, board, origin, target);
   }
 
   function renderSquarePointers(from, to) {
@@ -917,8 +1051,12 @@
     const target = document.createElement('div');
     target.className = 'pawnforge-pointer pawnforge-pointer-target';
     target.dataset.pawnforgePointer = 'target';
-    pointerElements = [origin, target];
-    document.body.append(origin, target);
+    const arrow = document.createElementNS(SVG_NS, 'svg');
+    arrow.setAttribute('class', 'pawnforge-pointer pawnforge-pointer-arrow');
+    arrow.dataset.pawnforgePointer = 'arrow';
+    arrow.setAttribute('aria-hidden', 'true');
+    pointerElements = [origin, target, arrow];
+    document.body.append(origin, target, arrow);
     updatePointerPositions();
   }
 
@@ -1090,12 +1228,37 @@
     return 'piece';
   }
 
+  function formatUciMove(uci, separator = ' ➜ ') {
+    const from = uci.slice(0, 2).toUpperCase();
+    const to = uci.slice(2, 4).toUpperCase();
+    const promotion = uci.length > 4 ? `=${uci[4].toUpperCase()}` : '';
+    return `${from}${separator}${to}${promotion}`;
+  }
+
+  function updateEvalBar(evalCp) {
+    const score = whiteView(evalCp, currentSideToMove());
+    if (!Number.isFinite(score)) {
+      evalBarEl.hidden = true;
+      return;
+    }
+    let whitePercent;
+    if (Math.abs(score) >= 99000) whitePercent = score > 0 ? 100 : 0;
+    else whitePercent = Math.max(5, Math.min(95, 100 / (1 + Math.exp(-score / 250))));
+    evalFillEl.style.width = `${whitePercent.toFixed(1)}%`;
+    evalBarLabelEl.textContent = formatEvaluation(score);
+    evalBarEl.hidden = false;
+  }
+
   function selectCandidate(index) {
     if (!Number.isInteger(index) || index < 0) return;
     const candidate = activeCandidates.at(index);
     if (!candidate || typeof candidate.uci !== 'string' || candidate.uci.length < 4) return;
     const from = candidate.uci.slice(0, 2).toUpperCase();
     const to = candidate.uci.slice(2, 4).toUpperCase();
+    const promotionNames = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' };
+    const promotionSuffix = candidate.uci.length > 4 && promotionNames[candidate.uci[4].toLowerCase()]
+      ? ` (promote to ${promotionNames[candidate.uci[4].toLowerCase()]})`
+      : '';
     const turn = (currentSnapshot?.fen || '').split(' ')[1] === 'b' ? 'Black' : 'White';
     const pieceName = pieceNameAt(currentSnapshot?.fen, candidate.uci.slice(0, 2));
     const moveLine = typeof candidate.pv === 'string' ? candidate.pv.split(/\s+/).slice(0, 5).join(' ') : '';
@@ -1103,7 +1266,7 @@
     const summary = document.createElement('div');
     const move = document.createElement('span');
     move.className = 'pawnforge-move-tag';
-    move.textContent = `${from} ➜ ${to}`;
+    move.textContent = formatUciMove(candidate.uci);
     const evaluation = document.createElement('span');
     evaluation.className = 'pawnforge-eval-tag';
     evaluation.textContent = formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()));
@@ -1113,11 +1276,14 @@
     const loss = weakerLoss(candidate);
     const advice = loss === null ? 'should move' : `could play a weaker move (about ${(loss / 100).toFixed(1)} pawns below best):`;
     const lineSuffix = moveLine ? ` · ${moveLine}` : '';
-    explanation.textContent = `${turn} ${advice} the ${pieceName} on ${from} to ${to}${lineSuffix}`;
+    explanation.textContent = `${turn} ${advice} the ${pieceName} on ${from} to ${to}${promotionSuffix}${lineSuffix}`;
     msgEl.append(summary, explanation);
+    updateEvalBar(candidate.evalCp);
     updateMiniSummary(candidate);
     candidateEl.querySelectorAll('.pawnforge-candidate-pill').forEach((element, candidateIndex) => {
-      element.classList.toggle('active', candidateIndex === index);
+      const selected = candidateIndex === index;
+      element.classList.toggle('active', selected);
+      element.setAttribute('aria-pressed', String(selected));
     });
     renderSquarePointers(candidate.uci.slice(0, 2), candidate.uci.slice(2, 4));
   }
@@ -1150,13 +1316,15 @@
   }
 
   function updateMiniSummary(candidate) {
-    const move = `${candidate.uci.slice(0, 2).toUpperCase()}➜${candidate.uci.slice(2, 4).toUpperCase()}`;
+    const move = formatUciMove(candidate.uci, '➜');
     const verdictLabel = verdictEl.querySelector('.pawnforge-verdict-label')?.textContent;
     const verdictSuffix = verdictLabel ? ` · ${verdictLabel}` : '';
     miniSummaryEl.textContent = `${move} ${formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()))}${verdictSuffix}`;
   }
 
   function renderCandidates(candidates) {
+    const focusedButton = document.activeElement;
+    const focusedMove = candidateEl.contains(focusedButton) ? focusedButton.dataset.uci : null;
     candidateEl.replaceChildren();
     activeCandidates = Array.isArray(candidates) ? candidates.filter((c) => typeof c?.uci === 'string').slice(0, CANDIDATE_COUNT) : [];
     const suggested = weakerEl.checked ? weakerCandidateIndex(activeCandidates) : 0;
@@ -1164,12 +1332,13 @@
       const pill = document.createElement('button');
       pill.type = 'button';
       pill.className = 'pawnforge-candidate-pill';
+      pill.dataset.uci = candidate.uci;
       const rank = document.createElement('span');
       rank.className = 'pawnforge-candidate-rank';
       rank.textContent = `#${index + 1}`;
       const move = document.createElement('span');
       move.className = 'pawnforge-candidate-move';
-      move.textContent = `${candidate.uci.slice(0, 2).toUpperCase()} ➜ ${candidate.uci.slice(2, 4).toUpperCase()}`;
+      move.textContent = formatUciMove(candidate.uci);
       const evaluation = document.createElement('span');
       evaluation.className = 'pawnforge-candidate-eval';
       evaluation.textContent = formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()));
@@ -1180,10 +1349,20 @@
         note.textContent = 'suggested';
         pill.append(note);
       }
-      pill.addEventListener('click', () => selectCandidate(index));
+      pill.addEventListener('click', () => {
+        selectedMove = candidate.uci;
+        selectCandidate(index);
+      });
       candidateEl.appendChild(pill);
     });
-    if (activeCandidates.length) selectCandidate(suggested);
+    if (!activeCandidates.length) return;
+    const pinnedIndex = activeCandidates.findIndex((candidate) => candidate.uci === selectedMove);
+    const selectedIndex = pinnedIndex < 0 ? suggested : pinnedIndex;
+    selectCandidate(selectedIndex);
+    if (focusedMove) {
+      const focusedIndex = activeCandidates.findIndex((candidate) => candidate.uci === focusedMove);
+      candidateEl.children[focusedIndex < 0 ? selectedIndex : focusedIndex].focus({ preventScroll: true });
+    }
   }
 
   function setMinimized(next) {
@@ -1193,6 +1372,7 @@
     minimizeEl.title = minimized ? 'Expand' : 'Minimize';
     minimizeEl.setAttribute('aria-label', minimized ? 'Expand PawnForge Coach' : 'Minimize PawnForge Coach');
     minimizeEl.setAttribute('aria-expanded', String(!minimized));
+    if (hud.style.left) keepHudInViewport();
   }
 
   // True only when the opponent is a computer: chess.com's computer play pages, or a lichess game
@@ -1567,7 +1747,7 @@
   function skipPositionRead(force) {
     if (force || analysisInFlight || !lastPositionKey || observedPositionKey !== lastPositionKey) return false;
     if (!boardObserver || !boardObserveTarget?.isConnected || boardVersion !== lastCheckedBoardVersion) return false;
-    if (Date.now() - lastPositionReadAt >= IDLE_POSITION_READ_MS || normaliseFen(fenEl.value)) return false;
+    if (Date.now() - lastPositionReadAt >= IDLE_POSITION_READ_MS || manualFen) return false;
     const sameWorld = readSameWorldFen();
     return !sameWorld || sameWorld === lastPositionKey;
   }
@@ -1604,6 +1784,8 @@
       updatePointerPositions();
       return;
     }
+    if (force || failedAnalysis?.fen !== snapshot.fen) failedAnalysis = null;
+    if (failedAnalysis && Date.now() < failedAnalysis.retryAt) return;
     await searchPosition(snapshot);
   }
 
@@ -1619,6 +1801,7 @@
 
     try {
       await runPositionAnalysis(snapshot, requestId);
+      if (requestId === analysisRequest) failedAnalysis = null;
     } catch (error) {
       if (isExtension && !extensionContextAlive()) {
         shutdown();
@@ -1626,9 +1809,11 @@
       }
       if (error?.name === 'AbortError' || requestId !== analysisRequest) return;
       lastPositionKey = '';
+      const delay = Math.min(failedAnalysis ? failedAnalysis.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
+      failedAnalysis = { fen: snapshot.fen, delay, retryAt: Date.now() + delay };
       clearAnalysisUi();
       setMessage('Engine unavailable. Start PawnForge and check the endpoint.');
-      setHint(error?.message || endpoint);
+      setHint(`${error?.message || endpoint} · Retrying in ${delay / 1000}s. Choose Analyze to retry now.`);
     } finally {
       analysisInFlight = false;
       if (pendingAnalysis && active) {
@@ -1723,15 +1908,17 @@
       return null;
     }
     const local = url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
-    return local && !url.username && !url.password && url.pathname === '/api/analyze/position' ? url : null;
+    return local && !url.username && !url.password && !url.search && !url.hash
+      && url.pathname === '/api/analyze/position' ? url : null;
   }
 
   const isBoolean = (value) => typeof value === 'boolean';
+  const isHudPosition = (value) => Boolean(value) && Number.isFinite(value.left) && Number.isFinite(value.top);
 
   async function loadSettings() {
     if (!extensionStorage) return;
     try {
-      const stored = await extensionStorage.get(['endpoint', 'approximate', 'depth', 'weaker', 'minimized', 'botMode', 'pieceScores', 'pieceScoreFormat']);
+      const stored = await extensionStorage.get(['endpoint', 'approximate', 'depth', 'weaker', 'minimized', 'botMode', 'pieceScores', 'pieceScoreFormat', 'hudPosition']);
       // A stored value applies only when it is valid and the user has not changed that setting meanwhile.
       const apply = (key, isValid, set) => {
         if (!editedSettings.has(key) && isValid(stored[key])) set(stored[key]);
@@ -1744,6 +1931,9 @@
       apply('botMode', (value) => BOT_MODES.includes(value), (value) => { botMode = value; });
       apply('pieceScores', isBoolean, (value) => { pieceScoresEnabled = value; });
       apply('pieceScoreFormat', (value) => PIECE_SCORE_FORMATS.includes(value), (value) => { pieceScoreFormat = value; });
+      apply('hudPosition', isHudPosition, (value) => {
+        positionHud(value.left, value.top, hud.getBoundingClientRect());
+      });
       pieceScoresEl.checked = pieceScoresEnabled;
       pieceFormatEl.value = pieceScoreFormat;
       botModeEl.value = botMode;
@@ -1758,7 +1948,7 @@
     if (!extensionStorage || !extensionContextAlive()) return;
     try {
       extensionStorage.set({
-        endpoint, depth, minimized, botMode, pieceScoreFormat,
+        endpoint, depth, minimized, botMode, pieceScoreFormat, hudPosition,
         pieceScores: pieceScoresEnabled, approximate: approximateEl.checked, weaker: weakerEl.checked
       }).catch(() => {});
     } catch (_error) {
@@ -1766,20 +1956,66 @@
     }
   }
 
-  function onViewportChange() {
+  function onViewportChange(event) {
+    if (event.type === 'resize' && hud.style.left) keepHudInViewport();
     updatePointerPositions();
   }
 
-  function onMouseMove(event) {
-    if (!dragging) return;
-    hud.style.left = `${dragInitialLeft + event.clientX - dragStartX}px`;
-    hud.style.top = `${dragInitialTop + event.clientY - dragStartY}px`;
+  function keepHudInViewport() {
+    const rect = hud.getBoundingClientRect();
+    positionHud(rect.left, rect.top, rect);
+  }
+
+  function positionHud(left, top, { width, height }) {
+    const clampedLeft = Math.round(Math.max(0, Math.min(left, window.innerWidth - width)));
+    const clampedTop = Math.round(Math.max(0, Math.min(top, window.innerHeight - height)));
+    hudPosition = { left: clampedLeft, top: clampedTop };
+    hud.style.left = `${clampedLeft}px`;
+    hud.style.top = `${clampedTop}px`;
     hud.style.right = 'auto';
     hud.style.bottom = 'auto';
   }
 
+  function onMouseMove(event) {
+    if (!dragging) return;
+    positionHud(dragInitialLeft + event.clientX - dragStartX, dragInitialTop + event.clientY - dragStartY, hud.getBoundingClientRect());
+  }
+
   function onMouseUp() {
+    if (!dragging) return;
     dragging = false;
+    editedSettings.add('hudPosition');
+    persistSettings();
+  }
+
+  function isEditableTarget(target) {
+    if (!target || typeof target.tagName !== 'string') return false;
+    const tag = target.tagName.toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.isContentEditable);
+  }
+
+  function onKeyDown(event) {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || isEditableTarget(event.target)) return;
+    if (event.code === 'KeyP') {
+      event.preventDefault();
+      setActive(!active);
+    } else if (event.code === 'KeyM') {
+      event.preventDefault();
+      setMinimized(!minimized);
+      editedSettings.add('minimized');
+      persistSettings();
+    } else if (event.code === 'KeyC' && !copyFenEl.disabled) {
+      event.preventDefault();
+      copyFenEl.click();
+    } else if (/^Digit[1-5]$/.test(event.code) && active) {
+      const index = Number(event.code.slice(5)) - 1;
+      const candidate = activeCandidates.at(index);
+      if (candidate) {
+        event.preventDefault();
+        selectedMove = candidate.uci;
+        selectCandidate(index);
+      }
+    }
   }
 
   // Stops an instance whose extension context died or whose HUD was replaced by a newer instance.
@@ -1799,6 +2035,8 @@
     window.removeEventListener('mouseup', onMouseUp);
     window.removeEventListener('scroll', onViewportChange);
     window.removeEventListener('resize', onViewportChange);
+    window.removeEventListener('keydown', onKeyDown);
+    hudSizeObserver?.disconnect();
     document.removeEventListener('pointerdown', onBoardPointerDown, true);
     removePointers();
     clearVerdict();
@@ -1845,6 +2083,7 @@
     editedSettings.add('weaker');
     persistSettings();
     // Re-rank the lines already on screen; no new engine request is needed.
+    selectedMove = null;
     if (activeCandidates.length) renderCandidates(activeCandidates);
   });
   sideEl.addEventListener('change', () => {
@@ -1892,14 +2131,46 @@
     if (pieceScores?.moves) renderPieceScores();
   });
   analyzeEl.addEventListener('click', () => analyzePosition(true, { optIn: true }));
+  function setManualFen(value) {
+    if (Boolean(value) !== Boolean(manualFen)) previousAnalysis = null;
+    manualFen = value;
+    liveBoardEl.hidden = !value;
+    currentSnapshot = null;
+    clearPieceScores();
+    clearAnalysisUi();
+    void analyzePosition(true);
+  }
+
   useFenEl.addEventListener('click', () => {
     const value = normaliseFen(fenEl.value);
     if (!value) {
-      setMessage('Enter a complete six-field FEN first.');
+      copyStatusEl.textContent = 'Enter a complete six-field FEN first.';
       return;
     }
     fenEl.value = value;
-    void analyzePosition(true);
+    setManualFen(value);
+  });
+  liveBoardEl.addEventListener('click', () => {
+    fenEl.value = '';
+    setManualFen(null);
+    fenEl.focus();
+  });
+  copyFenEl.addEventListener('click', async () => {
+    const snapshot = currentSnapshot;
+    if (!active || !snapshot?.fen || snapshot.approximate) return;
+    try {
+      await navigator.clipboard.writeText(snapshot.fen);
+      if (snapshot.fen === currentSnapshot?.fen && active) copyStatusEl.textContent = 'FEN copied.';
+    } catch {
+      if (snapshot.fen === currentSnapshot?.fen && active) copyStatusEl.textContent = 'Could not copy FEN.';
+    }
+  });
+  openPositionEl.addEventListener('click', () => {
+    const snapshot = currentSnapshot;
+    if (!active || !snapshot?.fen || snapshot.approximate) return;
+    const appUrl = new URL('/', endpoint);
+    appUrl.hash = new URLSearchParams({ fen: snapshot.fen }).toString();
+    window.open(appUrl.href, '_blank', 'noopener,noreferrer');
   });
   endpointEl.addEventListener('input', () => editedSettings.add('endpointField'));
   saveEndpointEl.addEventListener('click', () => {
@@ -1941,6 +2212,11 @@
   window.addEventListener('mouseup', onMouseUp);
   window.addEventListener('scroll', onViewportChange, { passive: true });
   window.addEventListener('resize', onViewportChange, { passive: true });
+  window.addEventListener('keydown', onKeyDown);
+  hudSizeObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => { if (hud.style.left) keepHudInViewport(); })
+    : null;
+  hudSizeObserver?.observe(hud);
   document.addEventListener('pointerdown', onBoardPointerDown, { capture: true, passive: true });
 
   if (extensionRuntime?.onMessage) {

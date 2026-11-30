@@ -26,6 +26,12 @@ test('unpacked extension reads the exact position from a chess.com board element
     await expect(page.locator('#pawnforge-hint')).toContainText('Source: page FEN');
     await expect(page.locator('#pawnforge-hud-msg')).toContainText('Black should move');
     expect((await page.locator('[data-pawnforge-pointer="origin"]').boundingBox()).x).toBeGreaterThanOrEqual(220);
+
+    const opening = context.waitForEvent('page');
+    await page.getByRole('button', { name: 'Open in PawnForge' }).click();
+    const opened = await opening;
+    await expect(opened.locator('#fenInput')).toHaveValue(fen);
+    await expect(opened.locator('[data-tab="explorer"]')).toHaveAttribute('aria-selected', 'true');
   } finally { await context.close(); }
 });
 

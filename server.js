@@ -1,5 +1,6 @@
 import { EngineWorker } from './engine-worker.js';
 import { DiskCache } from './disk-cache.js';
+import { Chess } from './vendor/chess.js';
 import {
   ENGINE_ELO_MAX, ENGINE_ELO_MIN, HttpError, START_FEN, chooseLosingMove, clampEval, classify,
   detectOpening, gameAccuracy, mapWithConcurrency, moveAccuracy, parsePgnMoves, parseScore, requireInteger, validateFen
@@ -125,6 +126,57 @@ async function cachedResult(key, compute) {
 const configuredHash = Number(process.env.PAWNFORGE_ENGINE_HASH_MB ?? 64);
 const ENGINE_HASH_MB = Number.isInteger(configuredHash) && configuredHash >= 16 && configuredHash <= 2048 ? configuredHash : 64;
 
+function parsePrincipalVariation(line) {
+  if (!line.startsWith('info depth ')) return null;
+  const fields = line.split(' ');
+  const rankIndex = fields.indexOf('multipv');
+  const scoreIndex = fields.indexOf('score');
+  const pvIndex = fields.indexOf('pv');
+  if (rankIndex < 0 || scoreIndex < 0 || pvIndex < 0) return null;
+  const scoreType = fields[scoreIndex + 1];
+  const uci = fields[pvIndex + 1];
+  if (!uci || !['cp', 'mate'].includes(scoreType)) return null;
+  return {
+    depth: Number(fields[2]),
+    rank: Number(fields[rankIndex + 1]),
+    evalCp: parseScore(scoreType, fields[scoreIndex + 2]),
+    bound: ['lowerbound', 'upperbound'].includes(fields[scoreIndex + 3]),
+    pv: fields.slice(pvIndex + 1).join(' '),
+    uci
+  };
+}
+
+async function collectPositionAnalysis(worker, fen, onDepth) {
+  let currentDepth = 0;
+  let checkmateScore = null;
+  const variations = new Map();
+  const buildResult = () => {
+    const topMoves = [...variations.values()].sort((a, b) => a.rank - b.rank);
+    const bestEvalCp = topMoves[0]?.evalCp ?? checkmateScore ?? 0;
+    return { fen, topMoves, bestEvalCp, source: 'stockfish' };
+  };
+
+  while (true) {
+    const line = await worker.waitFor(() => true, 8000);
+    if (line.startsWith('bestmove')) return buildResult();
+    if (/ score mate 0(?: |$)/.test(line)) {
+      checkmateScore = parseScore('mate', 0);
+    }
+    const variation = parsePrincipalVariation(line);
+    if (!variation || variation.depth < currentDepth) continue;
+    const { depth, rank, evalCp, bound, pv, uci } = variation;
+    if (depth > currentDepth) {
+      if (currentDepth >= 6) onDepth?.(currentDepth, buildResult());
+      variations.clear();
+      currentDepth = depth;
+    }
+    // Keep an exact score when Stockfish retries a line at the same depth.
+    if (!bound || !variations.has(rank)) {
+      variations.set(rank, { rank, evalCp, pv, uci });
+    }
+  }
+}
+
 // ── Engine Pool ──
 class EnginePool {
   constructor(size) {
@@ -145,41 +197,31 @@ class EnginePool {
     return w;
   }
 
+  // Picks a consistent worker for `fen` when idle so related searches (e.g. main analysis + piece
+  // move scores) reuse the same Stockfish transposition table; falls back to least-loaded worker.
+  workerForFen(fen) {
+    if (!this.enabled || this.workers.length === 0) {
+      throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
+    }
+    let hash = 0;
+    for (const character of fen) hash = (hash * 31 + character.codePointAt(0)) % 2147483647;
+    const preferred = this.workers[hash % this.workers.length];
+    const minPending = Math.min(...this.workers.map((w) => w.pending));
+    return preferred.pending <= minPending ? preferred : this.acquire();
+  }
+
   // `searchMoves` limits the search to those root moves (UCI "searchmoves"); each still gets its own line.
   // `worker` pins the search to one engine, so consecutive positions reuse its hash (game review).
-  async analyzePosition({ fen, depth = 12, multipv = 3, searchMoves = [], worker = null, signal }) {
+  // `onDepth(depth, partialResult)` fires as each intermediate depth (>= 6) completes when streaming.
+  async analyzePosition({ fen, depth = 12, multipv = 3, searchMoves = [], worker = null, signal, onDepth = null }) {
     if (!this.enabled) throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
     const key = `pos:${fen}:${depth}:${multipv}:${searchMoves.join(',')}`;
-    return cachedResult(key, () => (worker ?? this.acquire()).run(async (w) => {
+    return cachedResult(key, () => (worker ?? this.workerForFen(fen)).run(async (w) => {
       w.send(`setoption name MultiPV value ${multipv}`);
       w.send(`position fen ${fen}`);
       w.send(searchMoves.length ? `go depth ${depth} searchmoves ${searchMoves.join(' ')}` : `go depth ${depth}`);
 
-      const lines = [];
-      let checkmateScore = null;
-      while (true) {
-        const line = await w.waitFor(() => true, 8000);
-        if (line.startsWith('bestmove')) break;
-        if (!line.startsWith('info')) continue;
-        if (/ score mate 0\b/.test(line)) {
-          checkmateScore = parseScore('mate', 0);
-        }
-        if (line.includes(' pv ') && line.includes(' multipv ')) {
-          lines.push(line);
-        }
-      }
-
-      const topById = new Map();
-      for (const line of lines) {
-        const m = line.match(/multipv (\d+).*score (cp|mate) (-?\d+).* pv (.+)$/);
-        if (!m) continue;
-        const mpv = Number(m[1]);
-        topById.set(mpv, { rank: mpv, evalCp: parseScore(m[2], m[3]), pv: m[4], uci: m[4].split(' ')[0] });
-      }
-
-      const topMoves = [...topById.values()].sort((a, b) => a.rank - b.rank);
-      const bestEvalCp = topMoves.length > 0 ? topMoves[0].evalCp : (checkmateScore ?? 0);
-      return { fen, topMoves, bestEvalCp, source: 'stockfish' };
+      return collectPositionAnalysis(w, fen, onDepth);
     }, signal));
   }
 
@@ -325,19 +367,48 @@ async function analyzePositionRequest(req, res, signal) {
   const fen = validateFen(body.fen);
   const depth = requireInteger(body.settings?.depth, { name: 'depth', defaultValue: 12, min: 1, max: 20 });
   if (body.settings?.square !== undefined) return sendJson(res, 200, await analyzePieceMoves(fen, body.settings.square, depth, signal));
-  const result = await pool.analyzePosition({
-    fen,
-    signal,
-    depth,
-    multipv: requireInteger(body.settings?.multiPv, { name: 'multiPv', defaultValue: 3, min: 1, max: 5 })
+  const multipv = requireInteger(body.settings?.multiPv, { name: 'multiPv', defaultValue: 3, min: 1, max: 5 });
+  if (body.stream !== true) {
+    return sendJson(res, 200, await pool.analyzePosition({ fen, signal, depth, multipv }));
+  }
+
+  res.writeHead(200, {
+    ...SECURITY_HEADERS,
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive'
   });
-  return sendJson(res, 200, result);
+  try {
+    const result = await pool.analyzePosition({
+      fen,
+      signal,
+      depth,
+      multipv,
+      onDepth: (completed, partialResult) => {
+        if (res.destroyed) return;
+        res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: partialResult })}\n\n`);
+      }
+    });
+    if (res.destroyed) return undefined;
+    res.write(`data: ${JSON.stringify({ type: 'final', result })}\n\n`);
+    return res.end();
+  } catch (error) {
+    if (res.destroyed) return undefined;
+    res.write(`data: ${JSON.stringify({ type: 'error', error: error.message || 'Engine error.' })}\n\n`);
+    return res.end();
+  }
 }
 
 // Scores every legal move of the piece on `square` in one search: one MultiPV line per move.
+// Legal moves are generated locally via chess.js to avoid an extra Stockfish perft round-trip.
 async function analyzePieceMoves(fen, square, depth, signal) {
   if (typeof square !== 'string' || !/^[a-h][1-8]$/.test(square)) throw new HttpError(400, 'square must be a board square such as e2.');
-  const moves = (await pool.legalMoves(fen, signal)).filter((uci) => uci.startsWith(square));
+  let moves;
+  try {
+    moves = new Chess(fen).moves({ square, verbose: true }).map((m) => `${m.from}${m.to}${m.promotion || ''}`);
+  } catch {
+    moves = (await pool.legalMoves(fen, signal)).filter((uci) => uci.startsWith(square));
+  }
   if (moves.length === 0) return { fen, square, moves: [] };
   const { topMoves } = await pool.analyzePosition({ fen, depth, multipv: moves.length, searchMoves: moves, signal });
   return { fen, square, moves: topMoves.map(({ uci, evalCp, pv }) => ({ uci, evalCp, pv })) };

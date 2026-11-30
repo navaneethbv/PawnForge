@@ -950,7 +950,9 @@ function saveSession() {
       moves: playedMoves.map(({ from, to, promotion }) => ({ from, to, promotion })),
       ply: currentMoveIndex
     }));
-  } catch (_e) {}
+  } catch {
+    // Keep play available when browser storage is disabled or full.
+  }
 }
 
 function restoreSession() {
@@ -958,7 +960,10 @@ function restoreSession() {
   try {
     const storage = positionSessionKey ? sessionStorage : localStorage;
     saved = JSON.parse(storage.getItem(positionSessionKey ?? SESSION_KEY) || 'null');
-  } catch (_e) { return; }
+  } catch {
+    // Unavailable storage or invalid JSON leaves the current starting position in place.
+    return;
+  }
   if (!saved || typeof saved.initialFen !== 'string' || !Array.isArray(saved.moves) || saved.moves.length > MAX_SAVED_PLIES) return;
   try {
     const replay = new Chess(saved.initialFen);

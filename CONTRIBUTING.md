@@ -34,6 +34,7 @@ CodeQL runs separately through `.github/workflows/codeql.yml`, including a weekl
 Its Swift job explicitly builds `macos/`; JavaScript, Actions, and C++ use analysis without a build.
 Default setup is disabled to avoid duplicate scans and ambiguous Swift autobuild detection.
 Codacy, CodeFactor, and CommitCheck also report separately.
+CodeFactor excludes the upstream source under `engine/Stockfish/**`. CodeQL scans the vendored C++ code.
 Application linting excludes vendored Stockfish and generated output.
 The browser suite uses a system-installed Stockfish in Linux CI and pinned test copies of frontend libraries.
 It is an integration check; the Vendored Stockfish job covers the vendored C++ engine.

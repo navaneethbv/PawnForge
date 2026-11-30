@@ -907,11 +907,11 @@ test('keeps the dragged panel reachable after the window narrows and shortens', 
   await page.mouse.move(960, 700);
   await page.mouse.up();
   await page.setViewportSize({ width: 380, height: 300 });
-  const hud = await page.locator('#pawnforge-hud').boundingBox();
-  expect(hud.x).toBeGreaterThanOrEqual(0);
-  expect(hud.y).toBeGreaterThanOrEqual(0);
-  expect(hud.x + hud.width).toBeLessThanOrEqual(380);
-  expect(hud.y + hud.height).toBeLessThanOrEqual(300);
+  // Chromium dispatches the resize event and observer callbacks asynchronously.
+  await expect.poll(async () => {
+    const hud = await page.locator('#pawnforge-hud').boundingBox();
+    return Boolean(hud && hud.x >= 0 && hud.y >= 0 && hud.x + hud.width <= 380 && hud.y + hud.height <= 300);
+  }).toBe(true);
   await page.locator('#pawnforge-save-endpoint').scrollIntoViewIfNeeded();
   await expect(page.locator('#pawnforge-save-endpoint')).toBeInViewport();
 });

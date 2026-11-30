@@ -1,5 +1,5 @@
 const requests = new Map();
-const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost'];
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
 // Only forward settings the overlay offers; anything else falls back to the fast default.
 function engineSettings(settings) {
@@ -25,7 +25,7 @@ function playSettings(play) {
 
 function localPort(endpoint) {
   const url = new URL(endpoint);
-  if (url.protocol === 'http:' && LOOPBACK_HOSTS.includes(url.hostname)
+  if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)
     && !url.username && !url.password && url.pathname === '/api/analyze/position' && !url.search && !url.hash) {
     return Number(url.port || 80);
   }
@@ -37,7 +37,7 @@ function fetchEngine(port, body, signal, play = false) {
   url.port = String(port);
   if (play) url.pathname = '/api/play/move';
   // Enforce the destination allowlist at the privileged fetch boundary as well.
-  if (LOOPBACK_HOSTS.includes(url.hostname)) {
+  if (LOOPBACK_HOSTS.has(url.hostname)) {
     return fetch(url, {
       redirect: 'error',
       credentials: 'omit',

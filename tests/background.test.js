@@ -90,3 +90,40 @@ test('the fair-play reminder is claimed once across tabs and worker restarts', a
   assert.deepEqual(await Promise.all([claim(1), claim(2)]), [true, false]);
   assert.equal(await startWorker()(3), false);
 });
+
+test('stream relay forwards partial updates and reports a missing final event', async () => {
+  let connect;
+  let handleMessage;
+  const posted = [];
+  const chrome = {
+    runtime: {
+      onConnect: { addListener: listener => { connect = listener; } },
+      onMessage: { addListener: () => {} }
+    },
+    tabs: { onRemoved: { addListener: () => {} } },
+    action: { onClicked: { addListener: () => {} } }
+  };
+  const partial = { type: 'partial', depth: 6, targetDepth: 8, result: {} };
+  vm.runInNewContext(await readFile('background.js', 'utf8'), {
+    chrome, URL, AbortController, TextDecoderStream, setTimeout, clearTimeout,
+    fetch: async (url, options) => {
+      assert.equal(String(url), 'http://127.0.0.1:4189/api/analyze/position');
+      assert.equal(options.redirect, 'error');
+      return new Response(`data: ${JSON.stringify(partial)}\r\n\r\n`, {
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    }
+  });
+  connect({
+    name: 'pawnforge-stream',
+    sender: { tab: { id: 1 } },
+    onDisconnect: { addListener: () => {} },
+    onMessage: { addListener: listener => { handleMessage = listener; }, removeListener: () => {} },
+    postMessage: message => posted.push(structuredClone(message))
+  });
+  await handleMessage({ type: 'analyze-position', endpoint: 'http://localhost:4189/api/analyze/position' });
+  assert.deepEqual(posted, [
+    { type: 'chunk', payload: partial },
+    { type: 'error', error: 'Analysis stream ended before completion.' }
+  ]);
+});

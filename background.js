@@ -1,4 +1,5 @@
 const requests = new Map();
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
 // Only forward settings the overlay offers; anything else falls back to the fast default.
 function engineSettings(settings) {
@@ -22,6 +23,33 @@ function playSettings(play) {
   return null;
 }
 
+function localPort(endpoint) {
+  const url = new URL(endpoint);
+  if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)
+    && !url.username && !url.password && url.pathname === '/api/analyze/position' && !url.search && !url.hash) {
+    return Number(url.port || 80);
+  }
+  throw new Error('Only the local PawnForge analysis endpoint is allowed.');
+}
+
+function fetchEngine(port, body, signal, play = false) {
+  const url = new URL('http://127.0.0.1/api/analyze/position');
+  url.port = String(port);
+  if (play) url.pathname = '/api/play/move';
+  // Enforce the destination allowlist at the privileged fetch boundary as well.
+  if (LOOPBACK_HOSTS.has(url.hostname)) {
+    return fetch(url, {
+      redirect: 'error',
+      credentials: 'omit',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal
+    });
+  }
+  throw new Error('Only the local PawnForge analysis endpoint is allowed.');
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'cancel-analysis' && sender.tab?.id) {
     const request = requests.get(slotKey(sender.tab.id, message.channel));
@@ -29,40 +57,103 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   if (message?.type !== 'analyze-position' || !sender.tab?.id) return undefined;
-  const key = slotKey(sender.tab.id, message.channel);
-  let url;
+  return relayPosition(message, slotKey(sender.tab.id, message.channel), sendResponse);
+});
+
+function relayPosition(message, key, sendResponse) {
+  const play = message.payload?.play ? playSettings(message.payload.play) : null;
+  let port;
   try {
-    url = new URL(message.endpoint);
-    if (url.protocol !== 'http:' || url.username || url.password || url.pathname !== '/api/analyze/position' || url.search || url.hash) throw new Error('Only the local PawnForge analysis endpoint is allowed.');
-  } catch (error) { sendResponse({ error: error.message }); return false; }
-  if (['127.0.0.1', 'localhost'].includes(url.hostname)) {
-    requests.get(key)?.controller.abort();
-    const controller = new AbortController();
+    port = localPort(message.endpoint);
+  } catch (error) {
+    sendResponse({ error: error.message });
+    return false;
+  }
+
+  requests.get(key)?.controller.abort();
+  const controller = new AbortController();
+  const request = { controller, requestId: message.requestId };
+  requests.set(key, request);
+  const timer = setTimeout(() => controller.abort(), 20000);
+  const body = play
+    ? { fen: message.payload?.fen, ...play }
+    : { fen: message.payload?.fen, settings: engineSettings(message.payload?.settings) };
+  fetchEngine(port, body, controller.signal, Boolean(play)).then(async (response) => {
+    const data = await response.json();
+    sendResponse(response.ok ? { data } : { error: data.error || `HTTP ${response.status}` });
+  }).catch((err) => sendResponse({ error: err.message })).finally(() => {
+    clearTimeout(timer);
+    if (requests.get(key) === request) requests.delete(key);
+  });
+  return true;
+}
+
+async function relayStream(response, post) {
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('text/event-stream') || !response.body) {
+    post({ type: 'final', result: await response.json() });
+    return;
+  }
+
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('Analysis stream ended before completion.');
+      const events = (buffer + value).split(/\r?\n\r?\n/);
+      buffer = events.pop();
+      for (const event of events) {
+        const line = event.split('\n').find((entry) => entry.startsWith('data: '));
+        if (!line) continue;
+        const payload = JSON.parse(line.slice(6));
+        post(payload);
+        if (payload.type === 'final' || payload.type === 'error') return;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+// Each port carries one progressive position request.
+chrome.runtime.onConnect?.addListener((port) => {
+  if (port.name !== 'pawnforge-stream') return;
+  const tabId = port.sender?.tab?.id;
+  if (!tabId) { port.disconnect(); return; }
+
+  const controller = new AbortController();
+  const post = (message) => {
+    try { port.postMessage(message); } catch { /* Port disconnected. */ }
+  };
+  port.onDisconnect.addListener(() => controller.abort());
+  async function handleMessage(message) {
+    if (message?.type !== 'analyze-position') return;
+    port.onMessage.removeListener(handleMessage);
+    const key = slotKey(tabId, message.channel);
     const request = { controller, requestId: message.requestId };
-    requests.set(key, request);
-    const timer = setTimeout(() => controller.abort(), 20000);
-    const play = message.payload?.play ? playSettings(message.payload.play) : null;
-    const localEndpoint = new URL(play ? 'http://127.0.0.1/api/play/move' : 'http://127.0.0.1/api/analyze/position');
-    localEndpoint.port = String(Number(url.port || 80));
-    const body = play
-      ? { fen: message.payload?.fen, ...play }
-      : { fen: message.payload?.fen, settings: engineSettings(message.payload?.settings) };
-    fetch(localEndpoint, {
-      redirect: 'error',
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    }).then(async (response) => {
-      const data = await response.json();
-      sendResponse(response.ok ? { data } : { error: data.error || `HTTP ${response.status}` });
-    }).catch((error) => sendResponse({ error: error.message })).finally(() => {
+    const timer = setTimeout(() => controller.abort(new Error('Analysis request timed out.')), 20000);
+
+    try {
+      const enginePort = localPort(message.endpoint);
+      requests.get(key)?.controller.abort();
+      requests.set(key, request);
+      const { fen, settings } = message.payload ?? {};
+      const body = { fen, settings: engineSettings(settings), stream: true };
+      const response = await fetchEngine(enginePort, body, controller.signal);
+      await relayStream(response, (payload) => post({ type: 'chunk', payload }));
+    } catch (error) {
+      post({ type: 'error', error: error.message });
+    } finally {
       clearTimeout(timer);
       if (requests.get(key) === request) requests.delete(key);
-    });
-    return true;
+    }
   }
-  sendResponse({ error: 'Only the local PawnForge analysis endpoint is allowed.' });
-  return false;
+  port.onMessage.addListener(handleMessage);
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   for (const channel of CHANNELS) {

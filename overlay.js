@@ -67,6 +67,13 @@
   let pendingAnalysis = null;
   const instanceId = crypto.getRandomValues(new Uint32Array(4)).join('-');
   let pollTimer = 0;
+  let boardObserver = null;
+  let boardObserveTarget = null;
+  let boardSettleTimer = 0;
+  let stabilityTimer = 0;
+  let boardVersion = 0;
+  let lastCheckedBoardVersion = -1;
+  let lastPositionReadAt = 0;
   let pointerElements = [];
   // The last analysed position, kept so the next one can be judged as the move that followed it.
   let previousAnalysis = null;
@@ -85,12 +92,14 @@
   let pieceCacheContext = '';
   const pieceMoveCache = new Map();
 
-  // A position must read the same on two consecutive polls before it is analysed, which skips
-  // mid-animation frames while keeping move-to-analysis latency well under half a second.
+  // A board MutationObserver triggers analysis ~60ms after DOM updates settle; the interval is a
+  // lightweight fallback for non-DOM FEN changes and extension-context health checks.
   const POLL_INTERVAL_MS = 250;
+  const BOARD_SETTLE_MS = 60;
+  const IDLE_POSITION_READ_MS = 750;
   // Board piece elements; lichess's drag "ghost" copy of a piece is not on the board.
   const PIECE_SELECTOR = '.piece:not(.ghost), piece:not(.ghost), [data-piece]:not(.ghost), [data-color][data-type]:not(.ghost)';
-  const POSITION_STABILITY_MS = 200;
+  const POSITION_STABILITY_MS = 80;
 
   const style = document.createElement('style');
   style.id = 'pawnforge-style';
@@ -808,12 +817,40 @@
     return pageFenPromise;
   }
 
+  function observeBoard(element) {
+    if (element === boardObserveTarget) return;
+    boardObserver?.disconnect();
+    boardObserver = null;
+    boardObserveTarget = element;
+    boardVersion += 1;
+    if (!element || typeof MutationObserver !== 'function') return;
+    boardObserver = new MutationObserver(() => {
+      boardVersion += 1;
+      window.clearTimeout(boardSettleTimer);
+      boardSettleTimer = window.setTimeout(() => {
+        if (active) void analyzePosition(false);
+      }, BOARD_SETTLE_MS);
+    });
+    boardObserver.observe(element, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-piece', 'data-color', 'data-type']
+    });
+  }
+
   async function detectCurrentPosition() {
     const manualFen = normaliseFen(fenEl.value);
     if (manualFen) return { fen: manualFen, source: 'manual FEN', board: findBoardModel() };
     const pageFen = await readPageFen();
-    if (pageFen) return { fen: pageFen, source: 'page FEN', board: findBoardModel() };
-    return readDomPosition();
+    if (pageFen) {
+      const board = findBoardModel();
+      observeBoard(board?.element ?? null);
+      return { fen: pageFen, source: 'page FEN', board };
+    }
+    const dom = readDomPosition();
+    observeBoard(dom?.board?.element ?? null);
+    return dom;
   }
 
   function squareRect(board, square) {
@@ -837,11 +874,13 @@
     element.style.height = `${Math.max(0, rect.height - 4)}px`;
   }
 
-  function updatePieceMarkerPositions() {
+  function updatePieceMarkerPositions(cachedBoard = null) {
     const element = pieceScores?.board?.element;
     if (!pieceMarkers.length || !element) return;
     if (!element.isConnected) { clearPieceScores(); return; }
-    const board = { element, rect: element.getBoundingClientRect(), orientation: boardOrientation(element) };
+    const board = cachedBoard && cachedBoard.element === element
+      ? cachedBoard
+      : { element, rect: element.getBoundingClientRect(), orientation: boardOrientation(element) };
     for (const marker of pieceMarkers) {
       const rect = squareRect(board, marker.dataset.square);
       if (rect) placeOnSquare(marker, rect);
@@ -849,20 +888,23 @@
   }
 
   function updatePointerPositions() {
-    updatePieceMarkerPositions();
-    if (!pointerMove && !verdictMarker) return;
     const element = currentSnapshot?.board?.element;
-    if (!element?.isConnected) { removePointers(); return; }
-    const board = { element, rect: element.getBoundingClientRect(), orientation: boardOrientation(element) };
+    const hasPointers = pointerMove || verdictMarker;
+    const board = hasPointers && element?.isConnected
+      ? { element, rect: element.getBoundingClientRect(), orientation: boardOrientation(element) }
+      : null;
+    updatePieceMarkerPositions(board);
+    if (!hasPointers) return;
+    if (!board) { removePointers(); return; }
     const verdictRect = verdictMarker && squareRect(board, verdictMarker.dataset.square);
     if (verdictRect) placeOnSquare(verdictMarker, verdictRect);
     if (!pointerMove) return;
     const origin = squareRect(board, pointerMove.from);
     const target = squareRect(board, pointerMove.to);
     const [originEl, targetEl] = pointerElements;
-    for (const [element, rect] of [[originEl, origin], [targetEl, target]]) {
-      if (!element || !rect) continue;
-      placeOnSquare(element, rect);
+    for (const [el, rect] of [[originEl, origin], [targetEl, target]]) {
+      if (!el || !rect) continue;
+      placeOnSquare(el, rect);
     }
   }
 
@@ -1196,23 +1238,102 @@
     return snapshot.fen.split(' ')[1] === 'w' ? last + 1 : last;
   }
 
-  // Sends one engine request, through the extension relay when running as an extension. Each
-  // channel has its own relay slot, so piece move scores never cancel the main analysis.
-  async function engineRequest(payload, { channel, relayId, controller, directUrl = endpoint, directBody = payload }) {
-    if (isExtension) {
-      controller.signal.addEventListener('abort', () => {
-        try {
-          extensionRuntime.sendMessage({ type: 'cancel-analysis', channel, requestId: relayId }).catch(() => {});
-        } catch (_error) { /* An orphaned extension has no relay left to cancel. */ }
-      }, { once: true });
+  function streamPortRequest(payload, { channel, relayId, controller, onPartial }) {
+    return new Promise((resolve, reject) => {
+      const { signal } = controller;
+      signal.throwIfAborted();
+      const port = extensionRuntime.connect({ name: 'pawnforge-stream' });
+      let settled = false;
+      const finish = (callback, value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        try { port.disconnect(); } catch { /* Port already disconnected. */ }
+        callback(value);
+      };
+      const onAbort = () => finish(reject, signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      port.onDisconnect.addListener(() => {
+        const reason = extensionRuntime.lastError?.message || 'Extension relay disconnected.';
+        finish(reject, new Error(reason));
+      });
+      port.onMessage.addListener((message) => {
+        if (settled) return;
+        const event = message?.type === 'chunk' ? message.payload : message;
+        if (event?.type === 'partial') onPartial(event.result, event.depth, event.targetDepth);
+        if (event?.type === 'final') finish(resolve, event.result);
+        if (event?.type === 'error') finish(reject, new Error(event.error || 'Engine error.'));
+      });
+      try {
+        port.postMessage({ type: 'analyze-position', channel, requestId: relayId, endpoint, payload });
+      } catch (error) {
+        finish(reject, error);
+      }
+    });
+  }
+
+  async function* analysisEvents(response) {
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        const events = (buffer + value).split(/\r?\n\r?\n/);
+        buffer = events.pop();
+        for (const event of events) {
+          const line = event.split('\n').find((entry) => entry.startsWith('data: '));
+          if (line) yield JSON.parse(line.slice(6));
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }
+
+  async function readStreamResult(response, onPartial) {
+    for await (const event of analysisEvents(response)) {
+      if (event.type === 'partial') onPartial(event.result, event.depth, event.targetDepth);
+      if (event.type === 'final') return event.result;
+      if (event.type === 'error') throw new Error(event.error || 'Engine error.');
+    }
+    throw new Error('Analysis stream ended before completion.');
+  }
+
+  // Each channel has its own relay slot, so piece move scores never cancel the main analysis.
+  async function relayEngineRequest(payload, { channel, relayId, controller, onPartial }) {
+    const { signal } = controller;
+    signal.throwIfAborted();
+    if (onPartial && typeof extensionRuntime.connect === 'function') {
+      return streamPortRequest(payload, { channel, relayId, controller, onPartial });
+    }
+    const cancel = () => {
+      try {
+        extensionRuntime.sendMessage({ type: 'cancel-analysis', channel, requestId: relayId }).catch(() => {});
+      } catch { /* An orphaned extension has no relay left to cancel. */ }
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
       const result = await extensionRuntime.sendMessage({ type: 'analyze-position', channel, requestId: relayId, endpoint, payload });
       if (result?.error) throw new Error(result.error);
       return result.data;
+    } finally {
+      signal.removeEventListener('abort', cancel);
     }
+  }
+
+  async function engineRequest(payload, { channel, relayId, controller, directUrl = endpoint, directBody = payload, onPartial = null }) {
+    if (isExtension) return relayEngineRequest(payload, { channel, relayId, controller, onPartial });
+
     const response = await fetch(directUrl, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(directBody), signal: controller.signal
+      body: JSON.stringify(onPartial ? { ...directBody, stream: true } : directBody),
+      signal: controller.signal
     });
+    const contentType = response.headers?.get('content-type') ?? '';
+    if (onPartial && response.ok && contentType.includes('text/event-stream') && response.body) {
+      return readStreamResult(response, onPartial);
+    }
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || `Engine returned HTTP ${response.status}`);
     return data;
@@ -1399,81 +1520,95 @@
     else void scorePieceMoves(square);
   }
 
+  function showMissingPosition(snapshot) {
+    lastPositionKey = '';
+    currentSnapshot = snapshot?.unstable || snapshot?.sideUnknown ? snapshot : null;
+    clearAnalysisUi();
+    if (snapshot?.unstable) {
+      setMessage('Waiting for the board to settle...');
+      setHint('The site is animating or exposing duplicate pieces.');
+    } else if (snapshot?.sideUnknown) {
+      setMessage('Board found. Choose White or Black, then Analyze.');
+      setHint('The site exposes pieces but not the side to move.');
+    } else {
+      setMessage('No chess position found on this page.');
+      setHint('Open a chessboard or paste a full FEN above.');
+    }
+  }
+
+  function allowApproximatePosition(snapshot, optIn) {
+    if (!snapshot.approximate || approximateEl.checked) return true;
+    if (optIn) {
+      // Pressing Analyze on a DOM-only board is an explicit request for approximate analysis.
+      approximateEl.checked = true;
+      editedSettings.add('approximate');
+      persistSettings();
+      return true;
+    }
+    lastPositionKey = '';
+    currentSnapshot = snapshot;
+    clearAnalysisUi();
+    setMessage('Board found. Press Analyze to use the visible pieces, or paste a full FEN.');
+    setHint('DOM pieces do not reveal castling, en passant, or draw counters, so live analysis waits for you to opt in.');
+    return false;
+  }
+
+  function positionIsStable(fen, force) {
+    const now = Date.now();
+    if (!force && fen === observedPositionKey) return now - observedPositionAt >= POSITION_STABILITY_MS;
+    observedPositionKey = fen;
+    observedPositionAt = now;
+    window.clearTimeout(stabilityTimer);
+    if (force) return true;
+    stabilityTimer = window.setTimeout(() => { void analyzePosition(); }, POSITION_STABILITY_MS + 10);
+    return false;
+  }
+
+  function skipPositionRead(force) {
+    if (force || analysisInFlight || !lastPositionKey || observedPositionKey !== lastPositionKey) return false;
+    if (!boardObserver || !boardObserveTarget?.isConnected || boardVersion !== lastCheckedBoardVersion) return false;
+    if (Date.now() - lastPositionReadAt >= IDLE_POSITION_READ_MS || normaliseFen(fenEl.value)) return false;
+    const sameWorld = readSameWorldFen();
+    return !sameWorld || sameWorld === lastPositionKey;
+  }
+
+  function cancelObsoleteAnalysis(snapshot, force, optIn) {
+    if (!force && snapshot?.fen === lastPositionKey) return;
+    analysisRequest += 1;
+    analysisController?.abort();
+    // Keep explicit actions while a changed board or settings cancel the old search.
+    if (!pendingAnalysis?.force) pendingAnalysis = { force, optIn };
+  }
+
   async function analyzePosition(force = false, { optIn = false } = {}) {
     if (!active) return;
     updateBotRow();
+    if (skipPositionRead(force)) return;
+
+    const checkedVersion = boardVersion;
     const snapshot = await detectCurrentPosition();
     if (!active) return;
+    lastCheckedBoardVersion = checkedVersion;
+    lastPositionReadAt = Date.now();
     if (analysisInFlight) {
-      if (force || snapshot?.fen !== lastPositionKey) {
-        analysisRequest += 1;
-        analysisController?.abort();
-        // Keep explicit actions while a changed board or settings cancel the old search.
-        if (!pendingAnalysis?.force) pendingAnalysis = { force, optIn };
-      }
+      cancelObsoleteAnalysis(snapshot, force, optIn);
       return;
     }
-    const requestId = ++analysisRequest;
-
     if (!snapshot?.fen) {
-      if (snapshot?.unstable) {
-        lastPositionKey = '';
-        currentSnapshot = snapshot;
-        clearAnalysisUi();
-        setMessage('Waiting for the board to settle...');
-        setHint('The site is animating or exposing duplicate pieces.');
-      } else if (snapshot?.sideUnknown) {
-        lastPositionKey = '';
-        currentSnapshot = snapshot;
-        clearAnalysisUi();
-        setMessage('Board found. Choose White or Black, then Analyze.');
-        setHint('The site exposes pieces but not the side to move.');
-      } else {
-        lastPositionKey = '';
-        currentSnapshot = null;
-        clearAnalysisUi();
-        setMessage('No chess position found on this page.');
-        setHint('Open a chessboard or paste a full FEN above.');
-      }
+      showMissingPosition(snapshot);
       return;
     }
-
-    if (snapshot.approximate && !approximateEl.checked) {
-      if (optIn) {
-        // Pressing Analyze on a DOM-only board is an explicit request for approximate analysis.
-        approximateEl.checked = true;
-        editedSettings.add('approximate');
-        persistSettings();
-      } else {
-        lastPositionKey = '';
-        currentSnapshot = snapshot;
-        clearAnalysisUi();
-        setMessage('Board found. Press Analyze to use the visible pieces, or paste a full FEN.');
-        setHint('DOM pieces do not reveal castling, en passant, or draw counters, so live analysis waits for you to opt in.');
-        return;
-      }
-    }
-    const now = Date.now();
-    if (!force) {
-      if (snapshot.fen !== observedPositionKey) {
-        observedPositionKey = snapshot.fen;
-        observedPositionAt = now;
-        return;
-      }
-      if (now - observedPositionAt < POSITION_STABILITY_MS) return;
-    } else {
-      observedPositionKey = snapshot.fen;
-      observedPositionAt = now;
-    }
-
+    if (!allowApproximatePosition(snapshot, optIn) || !positionIsStable(snapshot.fen, force)) return;
     if (!force && snapshot.fen === lastPositionKey) {
       currentSnapshot = snapshot;
       updatePointerPositions();
       return;
     }
+    await searchPosition(snapshot);
+  }
 
-    if (analysisInFlight) return;
-
+  async function searchPosition(snapshot) {
+    const requestId = ++analysisRequest;
     lastPositionKey = snapshot.fen;
     currentSnapshot = snapshot;
     clearAnalysisUi();
@@ -1483,56 +1618,7 @@
     analysisController = new AbortController();
 
     try {
-      const play = botPlayRequest(snapshot);
-      const payload = play ? { fen: snapshot.fen, play } : { fen: snapshot.fen, settings: { depth, multiPv: CANDIDATE_COUNT } };
-      if (isExtension && !extensionContextAlive()) {
-        shutdown();
-        return;
-      }
-      const data = await engineRequest(payload, {
-        channel: 'analysis',
-        relayId: `${instanceId}:${requestId}`,
-        controller: analysisController,
-        directUrl: play ? new URL('/api/play/move', endpoint) : endpoint,
-        directBody: play ? { fen: snapshot.fen, ...play } : payload
-      });
-      if (!active || requestId !== analysisRequest || snapshot.fen !== lastPositionKey) return;
-      const latestSnapshot = await detectCurrentPosition();
-      if (!active || requestId !== analysisRequest) return;
-      if (!latestSnapshot?.fen || latestSnapshot.fen !== snapshot.fen) {
-        lastPositionKey = '';
-        currentSnapshot = latestSnapshot;
-        clearAnalysisUi();
-        setMessage(latestSnapshot?.unstable ? 'Waiting for the board to settle...' : 'Board changed. Re-analyzing...');
-        setHint(latestSnapshot?.unstable ? 'The site is animating or exposing duplicate pieces.' : 'The position changed while the engine was thinking.');
-        window.setTimeout(() => analyzePosition(false), POSITION_STABILITY_MS + 25);
-        return;
-      }
-      if (play) {
-        // A bot-mode suggestion is deliberately not the best move, so it cannot judge the next one.
-        previousAnalysis = null;
-        clearVerdict();
-        if (!data.uci) {
-          setMessage('The engine returned no legal moves for this position.');
-          return;
-        }
-        renderCandidates([{ uci: data.uci, evalCp: data.evalCp, pv: data.uci }]);
-        const plan = play.mode === 'elo' ? `playing at Elo ${play.elo}` : `throwing the game by about move ${play.loseBy} (now move ${play.moveNumber})`;
-        setHint(`Vs bot: ${plan}.`);
-        return;
-      }
-      const verdict = previousAnalysis && judgePlayedMove(previousAnalysis, snapshot, data);
-      const hasMoves = Array.isArray(data.topMoves) && data.topMoves.length > 0;
-      previousAnalysis = hasMoves ? { fen: snapshot.fen, topMoves: data.topMoves } : null;
-      if (!hasMoves) {
-        setMessage('The engine returned no legal moves for this position.');
-        renderVerdict(verdict);
-        return;
-      }
-      renderVerdict(verdict);
-      renderCandidates(data.topMoves);
-      const turn = snapshot.fen.split(' ')[1] === 'b' ? 'Black' : 'White';
-      setHint(snapshot.approximate ? `Approximate: ${turn} to move (${snapshot.sideSource}); castling and en passant disabled; draw counters unknown. Paste a full FEN for accurate results.` : `Source: ${snapshot.source || 'position'}. Select a line to move the highlights.`);
+      await runPositionAnalysis(snapshot, requestId);
     } catch (error) {
       if (isExtension && !extensionContextAlive()) {
         shutdown();
@@ -1551,6 +1637,78 @@
         void analyzePosition(pending.force, { optIn: pending.optIn });
       }
     }
+  }
+
+  async function runPositionAnalysis(snapshot, requestId) {
+    if (isExtension && !extensionContextAlive()) {
+      shutdown();
+      return;
+    }
+    const play = botPlayRequest(snapshot);
+    const payload = play ? { fen: snapshot.fen, play } : { fen: snapshot.fen, settings: { depth, multiPv: CANDIDATE_COUNT } };
+    const data = await engineRequest(payload, {
+      channel: 'analysis',
+      relayId: `${instanceId}:${requestId}`,
+      controller: analysisController,
+      directUrl: play ? new URL('/api/play/move', endpoint) : endpoint,
+      directBody: play ? { fen: snapshot.fen, ...play } : payload,
+      onPartial: play ? null : (partial, completedDepth, targetDepth) => {
+        if (!active || requestId !== analysisRequest) return;
+        if (Array.isArray(partial?.topMoves) && partial.topMoves.length > 0) {
+          renderCandidates(partial.topMoves);
+          setHint(`Refining depth ${completedDepth}/${targetDepth}...`);
+        }
+      }
+    });
+    if (!active || requestId !== analysisRequest) return;
+    // Site FEN, move lists, and turn indicators can change independently of the observed board.
+    const latestSnapshot = await detectCurrentPosition();
+    if (!active || requestId !== analysisRequest) return;
+    if (latestSnapshot?.fen !== snapshot.fen) {
+      restartChangedPosition(latestSnapshot);
+      return;
+    }
+    currentSnapshot = latestSnapshot;
+    if (play) renderBotResult(data, play);
+    else renderPositionResult(latestSnapshot, data);
+  }
+
+  function restartChangedPosition(snapshot) {
+    lastPositionKey = '';
+    currentSnapshot = snapshot;
+    clearAnalysisUi();
+    setMessage(snapshot?.unstable ? 'Waiting for the board to settle...' : 'Board changed. Re-analyzing...');
+    setHint(snapshot?.unstable ? 'The site is animating or exposing duplicate pieces.' : 'The position changed while the engine was thinking.');
+    window.setTimeout(() => { void analyzePosition(); }, POSITION_STABILITY_MS + 25);
+  }
+
+  function renderBotResult(data, play) {
+    // A bot-mode suggestion is deliberately not the best move, so it cannot judge the next one.
+    previousAnalysis = null;
+    clearVerdict();
+    if (!data.uci) {
+      setMessage('The engine returned no legal moves for this position.');
+      return;
+    }
+    renderCandidates([{ uci: data.uci, evalCp: data.evalCp, pv: data.uci }]);
+    const plan = play.mode === 'elo' ? `playing at Elo ${play.elo}` : `throwing the game by about move ${play.loseBy} (now move ${play.moveNumber})`;
+    setHint(`Vs bot: ${plan}.`);
+  }
+
+  function renderPositionResult(snapshot, data) {
+    const verdict = previousAnalysis && judgePlayedMove(previousAnalysis, snapshot, data);
+    const hasMoves = Array.isArray(data.topMoves) && data.topMoves.length > 0;
+    previousAnalysis = hasMoves ? { fen: snapshot.fen, topMoves: data.topMoves } : null;
+    if (!hasMoves) {
+      clearAnalysisUi();
+      setMessage('The engine returned no legal moves for this position.');
+      renderVerdict(verdict);
+      return;
+    }
+    renderVerdict(verdict);
+    renderCandidates(data.topMoves);
+    const turn = snapshot.fen.split(' ')[1] === 'b' ? 'Black' : 'White';
+    setHint(snapshot.approximate ? `Approximate: ${turn} to move (${snapshot.sideSource}); castling and en passant disabled; draw counters unknown. Paste a full FEN for accurate results.` : `Source: ${snapshot.source || 'position'}. Select a line to move the highlights.`);
   }
 
   // Settings the user changes before storage finishes loading must not be overwritten by it.
@@ -1630,6 +1788,11 @@
     active = false;
     analysisRequest += 1;
     analysisController?.abort();
+    boardObserver?.disconnect();
+    boardObserver = null;
+    boardObserveTarget = null;
+    window.clearTimeout(boardSettleTimer);
+    window.clearTimeout(stabilityTimer);
     window.clearInterval(pollTimer);
     pollTimer = 0;
     window.removeEventListener('mousemove', onMouseMove);

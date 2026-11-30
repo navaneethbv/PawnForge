@@ -55,6 +55,9 @@
   let botGameDetected = false;
   let minimized = false;
   let lastPositionKey = '';
+  let manualFen = null;
+  let failedAnalysis = null;
+  let selectedMove = null;
   let activeCandidates = [];
   let currentSnapshot = null;
   let pointerMove = null;
@@ -98,18 +101,23 @@
   const BOARD_SETTLE_MS = 60;
   const IDLE_POSITION_READ_MS = 750;
   // Board piece elements; lichess's drag "ghost" copy of a piece is not on the board.
-  const PIECE_SELECTOR = '.piece:not(.ghost), piece:not(.ghost), [data-piece]:not(.ghost), [data-color][data-type]:not(.ghost)';
+  const PIECE_SELECTOR = '.piece:not(.ghost), piece:not(.ghost), [data-piece]:not(.ghost), [data-color][data-type]:not(.ghost), .ct-board-squares > .ct-pieceClass';
   const POSITION_STABILITY_MS = 80;
+  const INITIAL_RETRY_MS = 1000;
+  const MAX_RETRY_MS = 8000;
 
   const style = document.createElement('style');
   style.id = 'pawnforge-style';
   style.textContent = `
     #pawnforge-hud {
       position: fixed;
-      right: 24px;
-      bottom: 24px;
+      right: 16px;
+      bottom: 16px;
       z-index: 2147483646;
       width: min(360px, calc(100vw - 32px));
+      max-height: calc(100dvh - 32px);
+      display: flex;
+      flex-direction: column;
       box-sizing: border-box;
       padding: 14px;
       border: 1px solid rgba(34, 197, 94, 0.45);
@@ -175,7 +183,7 @@
     }
     .pawnforge-toggle input:checked + .pawnforge-slider { background: #16a34a; }
     .pawnforge-toggle input:checked + .pawnforge-slider::before { transform: translateX(13px); }
-    #pawnforge-hud-body { color: #94a3b8; }
+    #pawnforge-hud-body { color: #94a3b8; overflow-y: auto; }
     #pawnforge-hud-msg { min-height: 34px; }
     #pawnforge-hud-body > label { display: block; margin-top: 4px; }
     #pawnforge-verdict:empty { display: none; }
@@ -238,6 +246,9 @@
       color: #fff;
       outline: none;
     }
+    .pawnforge-candidate-pill:focus-visible { outline: 2px solid #86efac; outline-offset: -2px; }
+    .pawnforge-position-actions { flex-wrap: wrap; }
+    #pawnforge-copy-status { margin-top: 0; }
     .pawnforge-hint { margin-top: 8px; color: #94a3b8; font-size: 11px; }
     .pawnforge-move-tag {
       display: inline-block;
@@ -417,7 +428,13 @@
       <div class="pawnforge-control-row">
         <label for="pawnforge-fen">FEN</label>
         <input id="pawnforge-fen" type="text" autocomplete="off" spellcheck="false" placeholder="Optional position FEN" aria-label="Optional position FEN" />
-        <button id="pawnforge-use-fen" type="button">Use</button>
+        <button id="pawnforge-use-fen" type="button">Use FEN</button>
+      </div>
+      <div class="pawnforge-control-row pawnforge-position-actions">
+        <button id="pawnforge-live-board" type="button" hidden>Follow board</button>
+        <button id="pawnforge-copy-fen" type="button" disabled>Copy FEN</button>
+        <button id="pawnforge-open-position" type="button" disabled>Open in PawnForge</button>
+        <span class="pawnforge-hint" id="pawnforge-copy-status" role="status"></span>
       </div>
       <div class="pawnforge-control-row">
         <label for="pawnforge-endpoint">API</label>
@@ -438,6 +455,10 @@
   const fenEl = hud.querySelector('#pawnforge-fen');
   const analyzeEl = hud.querySelector('#pawnforge-analyze');
   const useFenEl = hud.querySelector('#pawnforge-use-fen');
+  const liveBoardEl = hud.querySelector('#pawnforge-live-board');
+  const copyFenEl = hud.querySelector('#pawnforge-copy-fen');
+  const openPositionEl = hud.querySelector('#pawnforge-open-position');
+  const copyStatusEl = hud.querySelector('#pawnforge-copy-status');
   const endpointEl = hud.querySelector('#pawnforge-endpoint');
   const saveEndpointEl = hud.querySelector('#pawnforge-save-endpoint');
   const hintEl = hud.querySelector('#pawnforge-hint');
@@ -474,7 +495,12 @@
   }
 
   function clearAnalysisUi() {
+    selectedMove = null;
     activeCandidates = [];
+    const exactPositionAvailable = active && currentSnapshot?.fen && !currentSnapshot.approximate;
+    copyFenEl.disabled = !exactPositionAvailable;
+    openPositionEl.disabled = !exactPositionAvailable;
+    copyStatusEl.textContent = '';
     candidateEl.replaceChildren();
     miniSummaryEl.textContent = '';
     removePointers();
@@ -528,6 +554,8 @@
   }
 
   function boardOrientation(board) {
+    const flipped = board?.closest('.ct-board-squares')?.closest('chess-board')?.getAttribute('flipped');
+    if (flipped && flipped !== 'false') return 'black';
     const elements = [board, board?.parentElement, board?.parentElement?.parentElement];
     const attributes = elements.flatMap((element) => [
       element?.getAttribute?.('data-orientation') || '',
@@ -550,6 +578,7 @@
       'chess-board',
       'cg-board',
       '.cg-board',
+      '.ct-board-squares',
       '[data-board]',
       '[role="grid"]',
       '[class*="chessboard" i]',
@@ -588,7 +617,8 @@
       element.getAttribute?.('data-color'),
       element.getAttribute?.('data-type'),
       classText(element)
-    ].filter(Boolean).join(' ').toLowerCase();
+    ].filter(Boolean).join(' ').toLowerCase()
+      .replace(/\bct-piece-(white|black)(?=pawn|knight|bishop|rook|queen|king)/, '$1 ');
     const compact = text.match(/(?:^|\s)([wb])([pnbrqk])(?:\s|$)/);
     if (compact) return compact[1] === 'w' ? compact[2].toUpperCase() : compact[2];
     const type = text.match(/\b(pawn|knight|bishop|rook|queen|king)\b/);
@@ -747,6 +777,7 @@
     const detectors = [
       [() => manualSideFor(rows.join('/')), 'chosen manually'],
       [() => sideFromDom(board), 'board attributes'],
+      [() => sideFromChessTempo(board), 'turn marker'],
       [sideFromSelectedPly, 'move list'],
       [() => sideFromLastMoveHighlight(board, squares), 'last-move highlight'],
       [sideFromRunningClock, 'running clock'],
@@ -757,6 +788,14 @@
       if (side) return { fen: `${rows.join('/')} ${side} - - 0 1`, board, source: 'approximate visible board', approximate: true, sideSource };
     }
     return { board, sideUnknown: true };
+  }
+
+  function sideFromChessTempo(board) {
+    const holder = board.element.closest('.ct-board-inner-holder');
+    const marker = holder?.querySelector(':scope > .ct-board-to-move-marker');
+    if (marker?.classList.contains('ct-board-to-move-marker-white')) return 'w';
+    if (marker?.classList.contains('ct-board-to-move-marker-black')) return 'b';
+    return null;
   }
 
   // A manual side applies to the position it was chosen for; once a move changes the board,
@@ -840,7 +879,6 @@
   }
 
   async function detectCurrentPosition() {
-    const manualFen = normaliseFen(fenEl.value);
     if (manualFen) return { fen: manualFen, source: 'manual FEN', board: findBoardModel() };
     const pageFen = await readPageFen();
     if (pageFen) {
@@ -1117,7 +1155,9 @@
     msgEl.append(summary, explanation);
     updateMiniSummary(candidate);
     candidateEl.querySelectorAll('.pawnforge-candidate-pill').forEach((element, candidateIndex) => {
-      element.classList.toggle('active', candidateIndex === index);
+      const selected = candidateIndex === index;
+      element.classList.toggle('active', selected);
+      element.setAttribute('aria-pressed', String(selected));
     });
     renderSquarePointers(candidate.uci.slice(0, 2), candidate.uci.slice(2, 4));
   }
@@ -1157,6 +1197,8 @@
   }
 
   function renderCandidates(candidates) {
+    const focusedButton = document.activeElement;
+    const focusedMove = candidateEl.contains(focusedButton) ? focusedButton.dataset.uci : null;
     candidateEl.replaceChildren();
     activeCandidates = Array.isArray(candidates) ? candidates.filter((c) => typeof c?.uci === 'string').slice(0, CANDIDATE_COUNT) : [];
     const suggested = weakerEl.checked ? weakerCandidateIndex(activeCandidates) : 0;
@@ -1164,6 +1206,7 @@
       const pill = document.createElement('button');
       pill.type = 'button';
       pill.className = 'pawnforge-candidate-pill';
+      pill.dataset.uci = candidate.uci;
       const rank = document.createElement('span');
       rank.className = 'pawnforge-candidate-rank';
       rank.textContent = `#${index + 1}`;
@@ -1180,10 +1223,20 @@
         note.textContent = 'suggested';
         pill.append(note);
       }
-      pill.addEventListener('click', () => selectCandidate(index));
+      pill.addEventListener('click', () => {
+        selectedMove = candidate.uci;
+        selectCandidate(index);
+      });
       candidateEl.appendChild(pill);
     });
-    if (activeCandidates.length) selectCandidate(suggested);
+    if (!activeCandidates.length) return;
+    const pinnedIndex = activeCandidates.findIndex((candidate) => candidate.uci === selectedMove);
+    const selectedIndex = pinnedIndex < 0 ? suggested : pinnedIndex;
+    selectCandidate(selectedIndex);
+    if (focusedMove) {
+      const focusedIndex = activeCandidates.findIndex((candidate) => candidate.uci === focusedMove);
+      candidateEl.children[focusedIndex < 0 ? selectedIndex : focusedIndex].focus({ preventScroll: true });
+    }
   }
 
   function setMinimized(next) {
@@ -1193,6 +1246,7 @@
     minimizeEl.title = minimized ? 'Expand' : 'Minimize';
     minimizeEl.setAttribute('aria-label', minimized ? 'Expand PawnForge Coach' : 'Minimize PawnForge Coach');
     minimizeEl.setAttribute('aria-expanded', String(!minimized));
+    if (hud.style.left) keepHudInViewport();
   }
 
   // True only when the opponent is a computer: chess.com's computer play pages, or a lichess game
@@ -1567,7 +1621,7 @@
   function skipPositionRead(force) {
     if (force || analysisInFlight || !lastPositionKey || observedPositionKey !== lastPositionKey) return false;
     if (!boardObserver || !boardObserveTarget?.isConnected || boardVersion !== lastCheckedBoardVersion) return false;
-    if (Date.now() - lastPositionReadAt >= IDLE_POSITION_READ_MS || normaliseFen(fenEl.value)) return false;
+    if (Date.now() - lastPositionReadAt >= IDLE_POSITION_READ_MS || manualFen) return false;
     const sameWorld = readSameWorldFen();
     return !sameWorld || sameWorld === lastPositionKey;
   }
@@ -1604,6 +1658,8 @@
       updatePointerPositions();
       return;
     }
+    if (force || failedAnalysis?.fen !== snapshot.fen) failedAnalysis = null;
+    if (failedAnalysis && Date.now() < failedAnalysis.retryAt) return;
     await searchPosition(snapshot);
   }
 
@@ -1619,6 +1675,7 @@
 
     try {
       await runPositionAnalysis(snapshot, requestId);
+      if (requestId === analysisRequest) failedAnalysis = null;
     } catch (error) {
       if (isExtension && !extensionContextAlive()) {
         shutdown();
@@ -1626,9 +1683,11 @@
       }
       if (error?.name === 'AbortError' || requestId !== analysisRequest) return;
       lastPositionKey = '';
+      const delay = Math.min(failedAnalysis ? failedAnalysis.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
+      failedAnalysis = { fen: snapshot.fen, delay, retryAt: Date.now() + delay };
       clearAnalysisUi();
       setMessage('Engine unavailable. Start PawnForge and check the endpoint.');
-      setHint(error?.message || endpoint);
+      setHint(`${error?.message || endpoint} · Retrying in ${delay / 1000}s. Choose Analyze to retry now.`);
     } finally {
       analysisInFlight = false;
       if (pendingAnalysis && active) {
@@ -1723,7 +1782,8 @@
       return null;
     }
     const local = url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
-    return local && !url.username && !url.password && url.pathname === '/api/analyze/position' ? url : null;
+    return local && !url.username && !url.password && !url.search && !url.hash
+      && url.pathname === '/api/analyze/position' ? url : null;
   }
 
   const isBoolean = (value) => typeof value === 'boolean';
@@ -1766,16 +1826,26 @@
     }
   }
 
-  function onViewportChange() {
+  function onViewportChange(event) {
+    if (event.type === 'resize' && hud.style.left) keepHudInViewport();
     updatePointerPositions();
+  }
+
+  function keepHudInViewport() {
+    const rect = hud.getBoundingClientRect();
+    positionHud(rect.left, rect.top, rect);
+  }
+
+  function positionHud(left, top, { width, height }) {
+    hud.style.left = `${Math.max(0, Math.min(left, window.innerWidth - width))}px`;
+    hud.style.top = `${Math.max(0, Math.min(top, window.innerHeight - height))}px`;
+    hud.style.right = 'auto';
+    hud.style.bottom = 'auto';
   }
 
   function onMouseMove(event) {
     if (!dragging) return;
-    hud.style.left = `${dragInitialLeft + event.clientX - dragStartX}px`;
-    hud.style.top = `${dragInitialTop + event.clientY - dragStartY}px`;
-    hud.style.right = 'auto';
-    hud.style.bottom = 'auto';
+    positionHud(dragInitialLeft + event.clientX - dragStartX, dragInitialTop + event.clientY - dragStartY, hud.getBoundingClientRect());
   }
 
   function onMouseUp() {
@@ -1799,6 +1869,7 @@
     window.removeEventListener('mouseup', onMouseUp);
     window.removeEventListener('scroll', onViewportChange);
     window.removeEventListener('resize', onViewportChange);
+    hudSizeObserver?.disconnect();
     document.removeEventListener('pointerdown', onBoardPointerDown, true);
     removePointers();
     clearVerdict();
@@ -1845,6 +1916,7 @@
     editedSettings.add('weaker');
     persistSettings();
     // Re-rank the lines already on screen; no new engine request is needed.
+    selectedMove = null;
     if (activeCandidates.length) renderCandidates(activeCandidates);
   });
   sideEl.addEventListener('change', () => {
@@ -1892,14 +1964,46 @@
     if (pieceScores?.moves) renderPieceScores();
   });
   analyzeEl.addEventListener('click', () => analyzePosition(true, { optIn: true }));
+  function setManualFen(value) {
+    if (Boolean(value) !== Boolean(manualFen)) previousAnalysis = null;
+    manualFen = value;
+    liveBoardEl.hidden = !value;
+    currentSnapshot = null;
+    clearPieceScores();
+    clearAnalysisUi();
+    void analyzePosition(true);
+  }
+
   useFenEl.addEventListener('click', () => {
     const value = normaliseFen(fenEl.value);
     if (!value) {
-      setMessage('Enter a complete six-field FEN first.');
+      copyStatusEl.textContent = 'Enter a complete six-field FEN first.';
       return;
     }
     fenEl.value = value;
-    void analyzePosition(true);
+    setManualFen(value);
+  });
+  liveBoardEl.addEventListener('click', () => {
+    fenEl.value = '';
+    setManualFen(null);
+    fenEl.focus();
+  });
+  copyFenEl.addEventListener('click', async () => {
+    const snapshot = currentSnapshot;
+    if (!active || !snapshot?.fen || snapshot.approximate) return;
+    try {
+      await navigator.clipboard.writeText(snapshot.fen);
+      if (snapshot.fen === currentSnapshot?.fen && active) copyStatusEl.textContent = 'FEN copied.';
+    } catch {
+      if (snapshot.fen === currentSnapshot?.fen && active) copyStatusEl.textContent = 'Could not copy FEN.';
+    }
+  });
+  openPositionEl.addEventListener('click', () => {
+    const snapshot = currentSnapshot;
+    if (!active || !snapshot?.fen || snapshot.approximate) return;
+    const appUrl = new URL('/', endpoint);
+    appUrl.hash = new URLSearchParams({ fen: snapshot.fen }).toString();
+    window.open(appUrl.href, '_blank', 'noopener,noreferrer');
   });
   endpointEl.addEventListener('input', () => editedSettings.add('endpointField'));
   saveEndpointEl.addEventListener('click', () => {
@@ -1941,6 +2045,10 @@
   window.addEventListener('mouseup', onMouseUp);
   window.addEventListener('scroll', onViewportChange, { passive: true });
   window.addEventListener('resize', onViewportChange, { passive: true });
+  const hudSizeObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => { if (hud.style.left) keepHudInViewport(); })
+    : null;
+  hudSizeObserver?.observe(hud);
   document.addEventListener('pointerdown', onBoardPointerDown, { capture: true, passive: true });
 
   if (extensionRuntime?.onMessage) {

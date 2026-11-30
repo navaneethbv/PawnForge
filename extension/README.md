@@ -31,8 +31,9 @@ Evaluations are shown from White's point of view, like the lichess and chess.com
 When a page has several boards or wraps its board in other elements, the overlay prefers the largest innermost board containing pieces.
 A smaller board with more pieces cannot displace the main endgame board.
 Highlights stay attached to the board used for that analysis, including when viewed from Black.
-A manual FEN takes precedence and supplies all six fields.
-The panel lists the five best engine moves, best first; select one to move the board highlights.
+Choose **Use FEN** to analyze a pasted position or **Follow board** to resume automatic tracking.
+**Copy FEN** copies the exact position shown in the panel when a full FEN is available. **Open in PawnForge** opens it in Move Explorer on the configured local server. The new tab keeps a separate board history.
+The panel lists up to five engine moves, best first. Selecting a move keeps it highlighted as the search deepens, as long as it remains among the candidates.
 The minimize button collapses the panel to a one-line bar that keeps analysing, highlights the suggested move on the board, and shows it with the last move's verdict.
 **Suggest weaker moves** selects the line with the largest loss between 0.4 and 1.5 pawns against the best move; if none qualifies it takes the closest weaker line under 1.5 pawns, and otherwise the best move.
 
@@ -55,7 +56,7 @@ A canvas-only board without a page FEN needs a manually pasted FEN because brows
 
 Automatic injection and page access are limited to Chess.com, Lichess, ChessTempo, and chess.org, including their subdomains.
 The extension toolbar can toggle the overlay on those websites.
-Chess.com and Lichess have site-specific readers, with generic DOM detection or a manually pasted FEN as fallbacks.
+Chess.com and Lichess have exact-position readers on supported pages. ChessTempo can use its rendered pieces and turn marker. The overlay reads chess.org’s Chessground board through the DOM.
 Live compatibility with every page on those sites is not guaranteed.
 Chrome internal pages and other browser-protected pages cannot run content scripts.
 Position data is sent only to the configured loopback PawnForge endpoint through the extension background worker.

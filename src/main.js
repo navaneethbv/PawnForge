@@ -940,10 +940,12 @@ async function importGames() {
 // The board history survives a reload; only moves are stored and they are replayed on load.
 const SESSION_KEY = 'pawnforge_session';
 const MAX_SAVED_PLIES = 1000;
+let positionSessionKey = null;
 
 function saveSession() {
   try {
-    localStorage.setItem(SESSION_KEY, JSON.stringify({
+    const storage = positionSessionKey ? sessionStorage : localStorage;
+    storage.setItem(positionSessionKey ?? SESSION_KEY, JSON.stringify({
       initialFen,
       moves: playedMoves.map(({ from, to, promotion }) => ({ from, to, promotion })),
       ply: currentMoveIndex
@@ -953,7 +955,10 @@ function saveSession() {
 
 function restoreSession() {
   let saved;
-  try { saved = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch (_e) { return; }
+  try {
+    const storage = positionSessionKey ? sessionStorage : localStorage;
+    saved = JSON.parse(storage.getItem(positionSessionKey ?? SESSION_KEY) || 'null');
+  } catch (_e) { return; }
   if (!saved || typeof saved.initialFen !== 'string' || !Array.isArray(saved.moves) || saved.moves.length > MAX_SAVED_PLIES) return;
   try {
     const replay = new Chess(saved.initialFen);
@@ -2195,6 +2200,20 @@ if (['true', '1'].includes(urlParams.get('coach'))) {
   try { coachEnabled = localStorage.getItem('pawnforge_coach') === 'true'; } catch (_e) {}
 }
 
+function loadLinkedPosition() {
+  const fen = new URLSearchParams(window.location.hash.slice(1)).get('fen');
+  if (fen === null) return null;
+  try {
+    game = createPosition(fen);
+    initialFen = game.fen();
+    // A position from an overlay tab gets its own history, separate from the saved game.
+    positionSessionKey = `${SESSION_KEY}:${initialFen}`;
+    return null;
+  } catch (error) {
+    return error.message;
+  }
+}
+
 // ── Initialize ──
 try {
   const savedSound = localStorage.getItem('pawnforge_sound');
@@ -2202,6 +2221,7 @@ try {
 } catch (_e) {}
 setSoundEnabled(soundEnabled);
 
+const linkedPositionError = loadLinkedPosition();
 restoreSession();
 board = window.Chessboard('board', {
   draggable: true,
@@ -2213,10 +2233,16 @@ board = window.Chessboard('board', {
 });
 
 initTabs();
+if (positionSessionKey) activateTab('explorer');
 renderPuzzlePanel();
 bindUI();
 syncOverlaySize();
 renderMoves();
+if (linkedPositionError) {
+  el.fenInput.setAttribute('aria-invalid', 'true');
+  el.fenError.textContent = linkedPositionError;
+  el.fenError.hidden = false;
+}
 const restoredLastMove = playedMoves.at(currentMoveIndex);
 if (currentMoveIndex >= 0 && restoredLastMove) highlightLastMove(restoredLastMove.from, restoredLastMove.to, null);
 updateEvalBar(0);

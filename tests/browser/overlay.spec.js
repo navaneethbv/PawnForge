@@ -474,7 +474,12 @@ test('a changed position cancels the overlay search and starts the new one', asy
   await injectOverlay(page);
   await page.locator('#pawnforge-approximate').check();
   await expect.poll(() => requests).toBe(1);
-  await page.locator('#pawnforge-fen').fill('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
+  await page.evaluate(() => {
+    const pawn = document.querySelector('.piece.square-87');
+    pawn.classList.replace('square-87', 'square-86');
+    pawn.style.top = '120px';
+    document.querySelector('.main-line-row').insertAdjacentHTML('beforeend', '<span class="black-move selected">h6</span>');
+  });
   await expect.poll(() => page.evaluate(() => window.cancelledOverlay)).toBe(1);
   await expect.poll(() => requests).toBe(2);
   await expect(page.locator('#pawnforge-hud-msg')).toContainText('E2');
@@ -486,6 +491,53 @@ async function openSiteUrl(page, url) {
   await page.route(url, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><body></body></html>' }));
   await page.goto(url);
 }
+
+test('reads a flipped ChessTempo board and its own turn marker', async ({ page }) => {
+  const fens = await routeAnalysis(page);
+  await openSiteUrl(page, 'https://chesstempo.com/analysis');
+  await page.setContent(`<!doctype html><body>
+    <chess-board flipped="true">
+      <div class="ct-board-holder">
+        <div class="ct-board-inner-holder">
+          <div class="ct-board-to-move-marker ct-board-to-move-marker-black ct-board-to-move-marker-bottom"></div>
+          <div class="ct-board-squares" style="position:relative;width:400px;height:400px">
+            <div class="ct-pieceClass ct-piece-whiteking" style="position:absolute;left:37.5%;top:0;width:50px;height:50px"></div>
+            <div class="ct-pieceClass ct-piece-blackking" style="position:absolute;left:37.5%;top:87.5%;width:50px;height:50px"></div>
+            <div class="ct-pieceClass ct-piece-blackpawn" style="position:absolute;left:0;top:75%;width:50px;height:50px"></div>
+          </div>
+        </div>
+      </div>
+    </chess-board>
+  </body>`);
+  await injectOverlay(page);
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('Press Analyze');
+  await expect(page.getByRole('button', { name: 'Open in PawnForge' })).toBeDisabled();
+  await page.locator('#pawnforge-analyze').click();
+  await expect.poll(() => fens.at(-1)).toBe('4k3/7p/8/8/8/8/8/4K3 b - - 0 1');
+  await expect(page.locator('#pawnforge-hint')).toContainText('Black to move (turn marker)');
+});
+
+test('reads chess.org’s legacy Chessground board and last move squares', async ({ page }) => {
+  const fens = await routeAnalysis(page);
+  await openSiteUrl(page, 'https://chess.org/');
+  await page.setContent(`<!doctype html><body>
+    <div id="chessboard-game">
+      <div class="cg-board-wrap orientation-white">
+        <div class="cg-board" style="position:relative;width:400px;height:400px">
+          <piece class="white king" style="position:absolute;transform:translate(200px,350px);width:50px;height:50px"></piece>
+          <piece class="black king" style="position:absolute;transform:translate(200px,0);width:50px;height:50px"></piece>
+          <piece class="white pawn" style="position:absolute;transform:translate(200px,200px);width:50px;height:50px"></piece>
+          <square class="last-move" style="position:absolute;transform:translate(200px,300px);width:50px;height:50px"></square>
+          <square class="last-move" style="position:absolute;transform:translate(200px,200px);width:50px;height:50px"></square>
+        </div>
+      </div>
+    </div>
+  </body>`);
+  await injectOverlay(page);
+  await page.locator('#pawnforge-analyze').click();
+  await expect.poll(() => fens.at(-1)).toBe('4k3/8/8/8/4P3/8/8/4K3 b - - 0 1');
+  await expect(page.locator('#pawnforge-hint')).toContainText('Black to move (last-move highlight)');
+});
 
 test('vs-bot modes appear only on computer games and send rated or losing play requests', async ({ page }) => {
   const plays = [];
@@ -734,9 +786,16 @@ test('renders partial candidates before the engine sends the final result', asyn
       const send = (controller, event) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
       return new Response(new ReadableStream({
         start(controller) {
-          send(controller, { type: 'partial', depth: 6, targetDepth: 8, result: { topMoves: [{ uci: 'e2e4', evalCp: 25, pv: 'e2e4 e7e5' }] } });
+          send(controller, { type: 'partial', depth: 6, targetDepth: 8, result: { topMoves: [
+            { uci: 'e2e4', evalCp: 25, pv: 'e2e4 e7e5' },
+            { uci: 'g1f3', evalCp: 10, pv: 'g1f3 d7d5' }
+          ] } });
           window.finishAnalysis = () => {
-            send(controller, { type: 'final', result: { topMoves: [{ uci: 'd2d4', evalCp: 35, pv: 'd2d4 d7d5' }] } });
+            send(controller, { type: 'final', result: { topMoves: [
+              { uci: 'd2d4', evalCp: 35, pv: 'd2d4 d7d5' },
+              { uci: 'e2e4', evalCp: 20, pv: 'e2e4 e7e5' },
+              { uci: 'g1f3', evalCp: 18, pv: 'g1f3 d7d5' }
+            ] } });
             controller.close();
           };
         }
@@ -749,8 +808,14 @@ test('renders partial candidates before the engine sends the final result', asyn
   const firstCandidate = page.locator('#pawnforge-hud-candidates button').first();
   await expect(firstCandidate).toContainText('E2 ➜ E4');
   await expect(page.locator('#pawnforge-hint')).toContainText('Refining depth 6/8');
+  const knight = page.locator('#pawnforge-hud-candidates button').filter({ hasText: 'G1 ➜ F3' });
+  await knight.focus();
+  await knight.press('Enter');
+  await expect(knight).toHaveAttribute('aria-pressed', 'true');
   await page.evaluate(() => window.finishAnalysis());
   await expect(firstCandidate).toContainText('D2 ➜ D4');
+  await expect(knight).toBeFocused();
+  await expect(knight).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('#pawnforge-hint')).toContainText('Source: manual FEN');
 });
 
@@ -777,4 +842,76 @@ test('detects a change exposed only through the extension FEN relay on an idle b
   const nextFen = blackToMove.replace(' b ', ' w ');
   await page.evaluate((fen) => { window.relayFen = fen; }, nextFen);
   await expect.poll(() => page.evaluate(() => window.analyzedFens.at(-1))).toBe(nextFen);
+});
+
+test('manual FEN is applied explicitly, can be copied, and can return to the board', async ({ page }) => {
+  const manual = '4k3/8/8/8/8/8/4P3/4K3 w - - 0 1';
+  const next = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+  const fens = await routeAnalysis(page);
+  await page.setContent(`<!doctype html><body><input id="fenInput" value="${start}"></body>`);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (text) => { window.copiedFen = text; } }
+    });
+  });
+  await injectOverlay(page);
+  await expect.poll(() => fens.at(-1)).toBe(start);
+  await page.locator('#pawnforge-fen').fill(manual);
+  await page.locator('#fenInput').fill(next);
+  await expect.poll(() => fens.at(-1)).toBe(next);
+  expect(fens).not.toContain(manual);
+
+  await page.locator('#pawnforge-use-fen').click();
+  await expect.poll(() => fens.at(-1)).toBe(manual);
+  await page.locator('#pawnforge-fen').fill(start);
+  await page.getByRole('button', { name: 'Copy FEN' }).click();
+  await expect(page.locator('#pawnforge-copy-status')).toHaveText('FEN copied.');
+  expect(await page.evaluate(() => window.copiedFen)).toBe(manual);
+  await page.getByRole('button', { name: 'Follow board' }).click();
+  await expect.poll(() => fens.at(-1)).toBe(next);
+  await expect(page.locator('#pawnforge-fen')).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Follow board' })).toBeHidden();
+});
+
+test('backs off on an engine outage and resumes once the engine recovers', async ({ page }) => {
+  await page.clock.install();
+  await page.setContent(`<!doctype html><body><input id="fenInput" value="${start}"></body>`);
+  await page.evaluate(() => {
+    window.engineRequests = 0;
+    window.engineOnline = false;
+    window.fetch = async () => {
+      window.engineRequests += 1;
+      if (!window.engineOnline) throw new Error('Connection refused');
+      return Response.json({ topMoves: [{ uci: 'e2e4', evalCp: 10, pv: 'e2e4' }] });
+    };
+  });
+  await injectOverlay(page);
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('Engine unavailable');
+  await page.clock.runFor(750);
+  expect(await page.evaluate(() => window.engineRequests)).toBe(1);
+  await page.clock.runFor(500);
+  expect(await page.evaluate(() => window.engineRequests)).toBe(2);
+  await page.evaluate(() => { window.engineOnline = true; });
+  await page.clock.runFor(2300);
+  await expect(page.locator('#pawnforge-hud-candidates button').first()).toContainText('E2 ➜ E4');
+  expect(await page.evaluate(() => window.engineRequests)).toBe(3);
+});
+
+test('keeps the dragged panel reachable after the window narrows and shortens', async ({ page }) => {
+  await page.setViewportSize({ width: 1150, height: 800 });
+  await page.setContent('<!doctype html><body></body>');
+  await injectOverlay(page);
+  const header = await page.locator('#pawnforge-hud-title-text').boundingBox();
+  await page.mouse.move(header.x + 5, header.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(960, 700);
+  await page.mouse.up();
+  await page.setViewportSize({ width: 380, height: 300 });
+  const hud = await page.locator('#pawnforge-hud').boundingBox();
+  expect(hud.x).toBeGreaterThanOrEqual(0);
+  expect(hud.y).toBeGreaterThanOrEqual(0);
+  expect(hud.x + hud.width).toBeLessThanOrEqual(380);
+  expect(hud.y + hud.height).toBeLessThanOrEqual(300);
+  await page.locator('#pawnforge-save-endpoint').scrollIntoViewIfNeeded();
+  await expect(page.locator('#pawnforge-save-endpoint')).toBeInViewport();
 });

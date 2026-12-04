@@ -2074,28 +2074,7 @@
       return;
     }
     const play = botPlayRequest(snapshot);
-    const requestMultiPv = effectiveMultiPv();
-    const engineOpts = {
-      depth,
-      multiPv: requestMultiPv,
-      sessionId: instanceId,
-      ...(movetime > 0 ? { movetime } : {})
-    };
-    const payload = play ? { fen: snapshot.fen, play } : { fen: snapshot.fen, settings: engineOpts };
-    const data = await engineRequest(payload, {
-      channel: 'analysis',
-      relayId: `${instanceId}:${requestId}`,
-      controller: analysisController,
-      directUrl: play ? new URL('/api/play/move', endpoint) : endpoint,
-      directBody: play ? { fen: snapshot.fen, ...play } : payload,
-      onPartial: play ? null : (partial, completedDepth, targetDepth) => {
-        if (!active || requestId !== analysisRequest) return;
-        if (Array.isArray(partial?.topMoves) && partial.topMoves.length > 0) {
-          renderCandidates(partial.topMoves);
-          setHint(`Refining depth ${completedDepth}/${targetDepth}...`);
-        }
-      }
-    });
+    const data = await requestPositionMoves(snapshot.fen, play, requestId);
     if (!active || requestId !== analysisRequest) return;
     const latestSnapshot = await refreshPosition(snapshot, checkedVersion);
     if (!active || requestId !== analysisRequest) return;
@@ -2109,6 +2088,33 @@
     }
     if (play) renderBotResult(data, play);
     else renderPositionResult(latestSnapshot, data);
+  }
+
+  function requestPositionMoves(fen, play, requestId) {
+    const options = {
+      channel: 'analysis',
+      relayId: `${instanceId}:${requestId}`,
+      controller: analysisController
+    };
+    if (play) {
+      return engineRequest({ fen, play }, {
+        ...options,
+        directUrl: new URL('/api/play/move', endpoint),
+        directBody: { fen, ...play }
+      });
+    }
+    const settings = { depth, multiPv: effectiveMultiPv(), sessionId: instanceId };
+    if (movetime > 0) settings.movetime = movetime;
+    return engineRequest({ fen, settings }, {
+      ...options,
+      onPartial(partial, completedDepth, targetDepth) {
+        if (!active || requestId !== analysisRequest) return;
+        if (Array.isArray(partial?.topMoves) && partial.topMoves.length > 0) {
+          renderCandidates(partial.topMoves);
+          setHint(`Refining depth ${completedDepth}/${targetDepth}...`);
+        }
+      }
+    });
   }
 
   async function refreshPosition(snapshot, checkedVersion) {

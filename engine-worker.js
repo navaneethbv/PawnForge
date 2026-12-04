@@ -14,7 +14,7 @@ export class EngineWorker {
 
   start() {
     const proc = spawn(this.binary);
-    const session = { proc, lines: [], buffer: '', waiters: new Set(), error: null, ready: false };
+    const session = { proc, lines: [], buffer: '', waiters: new Set(), error: null, jobAbort: null, ready: false };
     this.session = session;
     const fail = (error) => {
       session.error = error;
@@ -48,6 +48,7 @@ export class EngineWorker {
     const deadline = Date.now() + timeoutMs;
     while (true) {
       if (session.error) throw session.error;
+      if (session.jobAbort) throw session.jobAbort;
       const index = session.lines.findIndex(predicate);
       if (index >= 0) return session.lines.splice(0, index + 1).at(-1);
       const remaining = deadline - Date.now();
@@ -57,6 +58,25 @@ export class EngineWorker {
         const timer = setTimeout(() => { session.waiters.delete(wake); reject(new Error('Engine timeout')); }, remaining);
         session.waiters.add(wake);
       });
+    }
+  }
+
+  // Interrupts an active search with UCI `stop`, waits for `bestmove` so no search output can
+  // leak into the next job, then drains to `readyok`; falls back to SIGKILL if unresponsive.
+  async gracefulStop(error, graceMs = 200) {
+    const session = this.session;
+    if (!session || session.error || !session.ready) {
+      this.stop(error);
+      return;
+    }
+    session.jobAbort = null;
+    try {
+      this.send('stop');
+      await this.waitFor((line) => line.startsWith('bestmove'), graceMs);
+      this.send('isready');
+      await this.waitFor((line) => line === 'readyok', graceMs);
+    } catch {
+      this.stop(error);
     }
   }
 
@@ -82,7 +102,14 @@ export class EngineWorker {
       signal?.throwIfAborted();
       if (Date.now() >= deadline) throw Object.assign(new Error('Engine queue timeout'), { statusCode: 503 });
       let timer;
-      const abort = () => this.stop(signal.reason);
+      const abort = () => {
+        if (!this.session || !this.session.ready) {
+          this.stop(signal.reason);
+          return;
+        }
+        this.session.jobAbort = signal.reason || new Error('Engine job aborted');
+        for (const wake of this.session.waiters) wake();
+      };
       signal?.addEventListener('abort', abort, { once: true });
       try {
         if (!this.session || this.session.error) { this.stop(); this.start(); }
@@ -94,10 +121,12 @@ export class EngineWorker {
         }
         return await task(this);
       } catch (error) {
-        this.stop(error);
+        if (signal?.aborted) await this.gracefulStop(error);
+        else this.stop(error);
         throw error;
       } finally {
         clearTimeout(timer);
+        if (this.session) this.session.jobAbort = null;
         signal?.removeEventListener('abort', abort);
       }
     });

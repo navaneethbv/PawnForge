@@ -1,0 +1,42 @@
+/**
+ * Runs in the page's MAIN world to read exact FENs from site objects (such as chess.com's
+ * wc-chess-board) synchronously on demand, avoiding per-poll chrome.scripting.executeScript IPC.
+ */
+(() => {
+  if (window.__pawnforge_fen_bridge_loaded) return;
+  window.__pawnforge_fen_bridge_loaded = true;
+
+  const FEN_RE = /^[^\s/]+(?:\/[^\s/]+){7} [wb] /;
+
+  function readChessComBoard() {
+    try {
+      const boards = [...document.querySelectorAll('wc-chess-board, chess-board')];
+      if (boards.length === 0) return null;
+      const area = (element) => {
+        const rect = element.getBoundingClientRect();
+        return rect.width * rect.height;
+      };
+      const board = boards.length === 1 ? boards[0] : boards.toSorted((a, b) => area(b) - area(a))[0];
+      return typeof board?.game?.getFEN === 'function' ? board.game.getFEN() : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function readFen() {
+    const values = [
+      typeof window.game?.fen === 'function' ? window.game.fen() : null,
+      typeof window.chess?.fen === 'function' ? window.chess.fen() : null,
+      window.__PAWNFORGE_FEN__,
+      readChessComBoard(),
+      document.querySelector('input#fenInput, input[name="fen"], input.fen')?.value,
+      ...[...document.querySelectorAll('.pair input.copyable')].map((input) => input.value)
+    ];
+    return values.find((value) => typeof value === 'string' && FEN_RE.test(value.trim())) || '';
+  }
+
+  document.documentElement.dataset.pawnforgeFenBridge = '1';
+  document.addEventListener('pawnforge:get-fen', () => {
+    document.documentElement.dataset.pawnforgeFen = readFen();
+  });
+})();

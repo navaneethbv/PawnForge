@@ -166,7 +166,7 @@ async function collectPositionAnalysis(worker, fen, onDepth) {
     if (!variation || variation.depth < currentDepth) continue;
     const { depth, rank, evalCp, bound, pv, uci } = variation;
     if (depth > currentDepth) {
-      if (currentDepth >= 6) onDepth?.(currentDepth, buildResult());
+      if (currentDepth >= 4) onDepth?.(currentDepth, buildResult());
       variations.clear();
       currentDepth = depth;
     }
@@ -177,6 +177,12 @@ async function collectPositionAnalysis(worker, fen, onDepth) {
   }
 }
 
+// Threads for the dedicated interactive worker used by single-position overlay queries.
+const configuredThreads = Number(process.env.PAWNFORGE_ENGINE_THREADS ?? Math.min(4, os.cpus().length));
+const INTERACTIVE_THREADS = Number.isInteger(configuredThreads) && configuredThreads >= 1 && configuredThreads <= 16
+  ? configuredThreads
+  : Math.max(1, Math.min(4, os.cpus().length));
+
 // ── Engine Pool ──
 class EnginePool {
   constructor(size) {
@@ -184,7 +190,27 @@ class EnginePool {
     this.size = size;
     const setupCommands = [`setoption name Hash value ${ENGINE_HASH_MB}`];
     this.workers = this.enabled ? Array.from({ length: size }, () => new EngineWorker(STOCKFISH_BIN, { setupCommands })) : [];
+    const interactiveSetup = [...setupCommands, `setoption name Threads value ${INTERACTIVE_THREADS}`];
+    this.interactiveWorker = this.enabled && INTERACTIVE_THREADS > 1
+      ? new EngineWorker(STOCKFISH_BIN, { setupCommands: interactiveSetup })
+      : null;
     this.pointer = 0;
+    this.ponderControllers = new Set();
+  }
+
+  allWorkers() {
+    return this.interactiveWorker ? [this.interactiveWorker, ...this.workers] : this.workers;
+  }
+
+  hasActiveWork() {
+    return this.allWorkers().some((w) => w.pending > 0);
+  }
+
+  cancelPonder() {
+    for (const controller of this.ponderControllers) {
+      controller.abort(new Error('Ponder preempted by user request'));
+    }
+    this.ponderControllers.clear();
   }
 
   acquire() {
@@ -197,14 +223,19 @@ class EnginePool {
     return w;
   }
 
-  // Picks a consistent worker for `fen` when idle so related searches (e.g. main analysis + piece
-  // move scores) reuse the same Stockfish transposition table; falls back to least-loaded worker.
-  workerForFen(fen) {
+  // Picks a consistent worker for `affinityKey` (tab/session ID when available, else FEN) so
+  // consecutive moves in the same game reuse Stockfish's transposition table. For interactive
+  // single-position queries, prefers the multi-threaded interactive worker when idle.
+  workerFor(affinityKey, { interactive = false } = {}) {
     if (!this.enabled || this.workers.length === 0) {
       throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
     }
+    if (interactive && this.interactiveWorker && this.interactiveWorker.pending === 0) {
+      return this.interactiveWorker;
+    }
     let hash = 0;
-    for (const character of fen) hash = (hash * 31 + character.codePointAt(0)) % 2147483647;
+    const key = String(affinityKey || '');
+    for (const character of key) hash = (hash * 31 + character.codePointAt(0)) % 2147483647;
     const preferred = this.workers[hash % this.workers.length];
     const minPending = Math.min(...this.workers.map((w) => w.pending));
     return preferred.pending <= minPending ? preferred : this.acquire();
@@ -212,17 +243,67 @@ class EnginePool {
 
   // `searchMoves` limits the search to those root moves (UCI "searchmoves"); each still gets its own line.
   // `worker` pins the search to one engine, so consecutive positions reuse its hash (game review).
-  // `onDepth(depth, partialResult)` fires as each intermediate depth (>= 6) completes when streaming.
-  async analyzePosition({ fen, depth = 12, multipv = 3, searchMoves = [], worker = null, signal, onDepth = null }) {
+  // `onDepth(depth, partialResult)` fires as each intermediate depth (>= 4) completes when streaming.
+  async analyzePosition({ fen, depth = 12, multipv = 3, movetime = null, searchMoves = [], worker = null, sessionId = null, interactive = false, isPonder = false, signal, onDepth = null }) {
     if (!this.enabled) throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
-    const key = `pos:${fen}:${depth}:${multipv}:${searchMoves.join(',')}`;
-    return cachedResult(key, () => (worker ?? this.workerForFen(fen)).run(async (w) => {
+    if (!isPonder) this.cancelPonder();
+    const key = `pos:${fen}:${depth}:${multipv}:${movetime ?? ''}:${searchMoves.join(',')}`;
+    const chosenWorker = worker ?? this.workerFor(sessionId || fen, { interactive });
+    return cachedResult(key, () => chosenWorker.run(async (w) => {
       w.send(`setoption name MultiPV value ${multipv}`);
       w.send(`position fen ${fen}`);
-      w.send(searchMoves.length ? `go depth ${depth} searchmoves ${searchMoves.join(' ')}` : `go depth ${depth}`);
+      const goParts = [`go depth ${depth}`];
+      if (movetime) goParts.push(`movetime ${movetime}`);
+      if (searchMoves.length) goParts.push(`searchmoves ${searchMoves.join(' ')}`);
+      w.send(goParts.join(' '));
 
       return collectPositionAnalysis(w, fen, onDepth);
     }, signal));
+  }
+
+  // Speculatively pre-analyzes the next 1-2 likely positions from the best PV into the cache while
+  // the engine is idle. Immediately aborted if any real request arrives.
+  schedulePonder({ fen, topMoves, depth, multipv, movetime = null, sessionId = null }) {
+    if (!this.enabled || !Array.isArray(topMoves) || topMoves.length === 0 || this.hasActiveWork()) return;
+    const nextFens = [];
+    try {
+      const best = topMoves[0];
+      const pvMoves = typeof best?.pv === 'string' ? best.pv.trim().split(/\s+/).filter(Boolean) : [best?.uci].filter(Boolean);
+      const game = new Chess(fen);
+      for (const uci of pvMoves.slice(0, 2)) {
+        const applied = game.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
+        if (!applied) break;
+        nextFens.push(game.fen());
+      }
+    } catch {
+      return;
+    }
+    if (nextFens.length === 0) return;
+
+    this.cancelPonder();
+    const controller = new AbortController();
+    this.ponderControllers.add(controller);
+    void (async () => {
+      try {
+        for (const nextFen of nextFens) {
+          if (controller.signal.aborted || this.hasActiveWork()) break;
+          await this.analyzePosition({
+            fen: nextFen,
+            depth,
+            multipv,
+            movetime,
+            sessionId,
+            interactive: true,
+            isPonder: true,
+            signal: controller.signal
+          });
+        }
+      } catch {
+        // Ponder cancellations or errors are silent.
+      } finally {
+        this.ponderControllers.delete(controller);
+      }
+    })();
   }
 
   // Scores every move in `moves` with one MultiPV search (one line per move), so all scores come from
@@ -230,6 +311,7 @@ class EnginePool {
   // the scores so far, so callers can show a ranking long before the search ends.
   async analyzeAllMoves({ fen, moves, depth, signal, onDepth }) {
     if (!this.enabled) throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
+    this.cancelPonder();
     return cachedResult(`all:${fen}:${depth}`, () => this.acquire().run(async (w) => {
       w.send(`setoption name MultiPV value ${moves.length}`);
       w.send(`position fen ${fen}`);
@@ -275,13 +357,14 @@ class EnginePool {
   async warmUp() {
     if (!this.enabled) return;
     const started = Date.now();
-    await Promise.allSettled(this.workers.map((worker) => worker.run(async () => {})));
+    await Promise.allSettled(this.allWorkers().map((worker) => worker.run(async () => {})));
     console.log(`Engines ready in ${Date.now() - started}ms`);
   }
 
   // Rated play is randomised by Stockfish itself, so it is never cached.
   async playAtElo({ fen, elo, movetime = 500, signal }) {
     if (!this.enabled) throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
+    this.cancelPonder();
     return this.acquire().run(async (w) => {
       w.send('setoption name MultiPV value 1');
       w.send('setoption name UCI_LimitStrength value true');
@@ -366,10 +449,46 @@ async function analyzePositionRequest(req, res, signal) {
   const body = await readJsonObject(req, signal);
   const fen = validateFen(body.fen);
   const depth = requireInteger(body.settings?.depth, { name: 'depth', defaultValue: 12, min: 1, max: 20 });
-  if (body.settings?.square !== undefined) return sendJson(res, 200, await analyzePieceMoves(fen, body.settings.square, depth, signal));
+  const movetime = body.settings?.movetime !== undefined && body.settings?.movetime !== null
+    ? requireInteger(body.settings.movetime, { name: 'movetime', min: 50, max: 10000 })
+    : null;
+  const sessionId = typeof body.settings?.sessionId === 'string' && body.settings.sessionId.length <= 80
+    ? body.settings.sessionId
+    : null;
+  if (body.settings?.square !== undefined) {
+    if (body.stream !== true) {
+      return sendJson(res, 200, await analyzePieceMoves(fen, body.settings.square, depth, signal, { movetime, sessionId }));
+    }
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive'
+    });
+    try {
+      const result = await analyzePieceMoves(fen, body.settings.square, depth, signal, {
+        movetime,
+        sessionId,
+        onDepth: (completed, partialResult) => {
+          if (res.destroyed) return;
+          res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: partialResult })}\n\n`);
+        }
+      });
+      if (res.destroyed) return undefined;
+      res.write(`data: ${JSON.stringify({ type: 'final', result })}\n\n`);
+      return res.end();
+    } catch (error) {
+      if (res.destroyed) return undefined;
+      res.write(`data: ${JSON.stringify({ type: 'error', error: error.message || 'Engine error.' })}\n\n`);
+      return res.end();
+    }
+  }
   const multipv = requireInteger(body.settings?.multiPv, { name: 'multiPv', defaultValue: 3, min: 1, max: 5 });
+  const interactive = Boolean(sessionId || body.stream === true);
   if (body.stream !== true) {
-    return sendJson(res, 200, await pool.analyzePosition({ fen, signal, depth, multipv }));
+    const result = await pool.analyzePosition({ fen, signal, depth, multipv, movetime, sessionId, interactive });
+    if (body.ponder === true) pool.schedulePonder({ fen, topMoves: result.topMoves, depth, multipv, movetime, sessionId });
+    return sendJson(res, 200, result);
   }
 
   res.writeHead(200, {
@@ -384,6 +503,9 @@ async function analyzePositionRequest(req, res, signal) {
       signal,
       depth,
       multipv,
+      movetime,
+      sessionId,
+      interactive,
       onDepth: (completed, partialResult) => {
         if (res.destroyed) return;
         res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: partialResult })}\n\n`);
@@ -391,7 +513,9 @@ async function analyzePositionRequest(req, res, signal) {
     });
     if (res.destroyed) return undefined;
     res.write(`data: ${JSON.stringify({ type: 'final', result })}\n\n`);
-    return res.end();
+    res.end();
+    if (body.ponder !== false) pool.schedulePonder({ fen, topMoves: result.topMoves, depth, multipv, movetime, sessionId });
+    return undefined;
   } catch (error) {
     if (res.destroyed) return undefined;
     res.write(`data: ${JSON.stringify({ type: 'error', error: error.message || 'Engine error.' })}\n\n`);
@@ -401,7 +525,7 @@ async function analyzePositionRequest(req, res, signal) {
 
 // Scores every legal move of the piece on `square` in one search: one MultiPV line per move.
 // Legal moves are generated locally via chess.js to avoid an extra Stockfish perft round-trip.
-async function analyzePieceMoves(fen, square, depth, signal) {
+async function analyzePieceMoves(fen, square, depth, signal, { movetime = null, sessionId = null, onDepth = null } = {}) {
   if (typeof square !== 'string' || !/^[a-h][1-8]$/.test(square)) throw new HttpError(400, 'square must be a board square such as e2.');
   let moves;
   try {
@@ -410,8 +534,19 @@ async function analyzePieceMoves(fen, square, depth, signal) {
     moves = (await pool.legalMoves(fen, signal)).filter((uci) => uci.startsWith(square));
   }
   if (moves.length === 0) return { fen, square, moves: [] };
-  const { topMoves } = await pool.analyzePosition({ fen, depth, multipv: moves.length, searchMoves: moves, signal });
-  return { fen, square, moves: topMoves.map(({ uci, evalCp, pv }) => ({ uci, evalCp, pv })) };
+  const formatMoves = (topMoves) => ({ fen, square, moves: topMoves.map(({ uci, evalCp, pv }) => ({ uci, evalCp, pv })) });
+  const { topMoves } = await pool.analyzePosition({
+    fen,
+    depth,
+    multipv: moves.length,
+    movetime,
+    searchMoves: moves,
+    sessionId,
+    interactive: true,
+    signal,
+    onDepth: onDepth ? (completed, partial) => onDepth(completed, formatMoves(partial.topMoves)) : null
+  });
+  return formatMoves(topMoves);
 }
 
 const PLAY_MODES = new Set(['elo', 'full', 'lose']);
@@ -627,6 +762,7 @@ async function dispatchApi(req, res, signal) {
       engine: pool.enabled ? 'stockfish' : 'unavailable',
       engineVersion: ENGINE_VERSION,
       engineHashMb: ENGINE_HASH_MB,
+      interactiveThreads: INTERACTIVE_THREADS,
       workers: pool.size,
       cacheSize: cache.cache.size,
       diskCache: diskCache ? diskCache.dir : null,
@@ -746,7 +882,8 @@ const server = http.createServer((req, res) => {
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.once(signal, () => {
-    for (const worker of pool.workers) worker.stop();
+    pool.cancelPonder();
+    for (const worker of pool.allWorkers()) worker.stop();
     server.close();
     server.closeAllConnections();
   });

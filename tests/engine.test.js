@@ -10,12 +10,16 @@ async function fixture(t, options = {}) {
   const binary = join(dir, 'engine');
   await writeFile(binary, `#!${process.execPath}\n` + `
 const readline = require('node:readline');
+let timer = null;
 readline.createInterface({input: process.stdin}).on('line', line => {
   if (line === 'uci') console.log('uciok');
   if (line === 'isready') console.log('readyok');
   if (line === 'crash') process.exit(1);
   if (line === 'flood') setInterval(() => console.log('info depth 1'), 10);
+  if (line === 'search') timer = setInterval(() => console.log('info depth 1'), 10);
+  if (line === 'stop') { clearInterval(timer); timer = null; console.log('bestmove e2e4'); }
   if (line === 'probe') console.log('bestmove e2e4');
+  if (line === 'pid') console.log('pid ' + process.pid);
 });`, { mode: 0o700 });
   const worker = new EngineWorker(binary, { timeoutMs: 2000, ...options });
   t.after(async () => { worker.stop(); await rm(dir, { recursive: true, force: true }); });
@@ -95,4 +99,20 @@ test('cancelling queued work releases capacity without interrupting the active j
   }
   assert.equal(cancelledTaskRan, false);
   assert.equal(worker.pending, 0);
+});
+
+test('aborts a UCI search with stop and keeps the same engine process alive', async t => {
+  const worker = await fixture(t);
+  const pidOf = () => worker.run(async w => { w.send('pid'); return w.waitFor(line => line.startsWith('pid ')); });
+  const beforePid = await pidOf();
+  const controller = new AbortController();
+  const job = worker.run(async w => {
+    w.send('search');
+    while (true) await w.waitFor(() => true);
+  }, controller.signal);
+  setTimeout(() => controller.abort(new Error('move changed')), 50);
+  await assert.rejects(job, /move changed/);
+  const afterPid = await pidOf();
+  assert.equal(afterPid, beforePid, 'graceful stop should reuse the warm process instead of respawning');
+  assert.equal(await probe(worker), 'bestmove e2e4');
 });

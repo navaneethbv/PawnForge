@@ -2,11 +2,25 @@ const requests = new Map();
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
 // Only forward settings the overlay offers; anything else falls back to the fast default.
+const ALLOWED_DEPTHS = [8, 12, 16, 20];
+const ALLOWED_MULTI_PV = [1, 3, 5];
+const ALLOWED_MOVETIMES = [150, 300, 500, 1000];
 function engineSettings(settings) {
-  const depth = [8, 12, 16, 20].includes(settings?.depth) ? settings.depth : 8;
+  const depth = ALLOWED_DEPTHS.includes(settings?.depth) ? settings.depth : 8;
+  const movetime = ALLOWED_MOVETIMES.includes(settings?.movetime) ? settings.movetime : undefined;
+  const sessionId = typeof settings?.sessionId === 'string' && settings.sessionId.length > 0 && settings.sessionId.length <= 80
+    ? settings.sessionId
+    : undefined;
+  const extra = {
+    ...(movetime !== undefined ? { movetime } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {})
+  };
   // Piece move scores: every legal move of the piece on this square, capped for a quick reply.
-  if (typeof settings?.square === 'string' && /^[a-h][1-8]$/.test(settings.square)) return { depth: Math.min(depth, 16), square: settings.square };
-  return { depth, multiPv: 5 };
+  if (typeof settings?.square === 'string' && /^[a-h][1-8]$/.test(settings.square)) {
+    return { depth: Math.min(depth, 16), square: settings.square, ...extra };
+  }
+  const multiPv = ALLOWED_MULTI_PV.includes(settings?.multiPv) ? settings.multiPv : 5;
+  return { depth, multiPv, ...extra };
 }
 
 // Each tab has one request slot per channel, so piece move scores never cancel the main analysis.
@@ -120,23 +134,33 @@ async function relayStream(response, post) {
   }
 }
 
-// Each port carries one progressive position request.
+// Each port can carry multiple sequential or multi-channel streaming requests for a tab.
 chrome.runtime.onConnect?.addListener((port) => {
   if (port.name !== 'pawnforge-stream') return;
   const tabId = port.sender?.tab?.id;
   if (!tabId) { port.disconnect(); return; }
 
-  const controller = new AbortController();
+  const activeControllers = new Set();
   const post = (message) => {
     try { port.postMessage(message); } catch { /* Port disconnected. */ }
   };
-  port.onDisconnect.addListener(() => controller.abort());
+  port.onDisconnect.addListener(() => {
+    for (const controller of activeControllers) controller.abort();
+    activeControllers.clear();
+  });
   async function handleMessage(message) {
+    if (message?.type === 'cancel-analysis') {
+      const request = requests.get(slotKey(tabId, message.channel));
+      if (request && request.requestId === message.requestId) request.controller.abort();
+      return;
+    }
     if (message?.type !== 'analyze-position') return;
-    port.onMessage.removeListener(handleMessage);
     const key = slotKey(tabId, message.channel);
+    const controller = new AbortController();
     const request = { controller, requestId: message.requestId };
+    const tag = message.requestId !== undefined ? { requestId: message.requestId } : {};
     const timer = setTimeout(() => controller.abort(new Error('Analysis request timed out.')), 20000);
+    activeControllers.add(controller);
 
     try {
       const enginePort = localPort(message.endpoint);
@@ -145,11 +169,14 @@ chrome.runtime.onConnect?.addListener((port) => {
       const { fen, settings } = message.payload ?? {};
       const body = { fen, settings: engineSettings(settings), stream: true };
       const response = await fetchEngine(enginePort, body, controller.signal);
-      await relayStream(response, (payload) => post({ type: 'chunk', payload }));
+      await relayStream(response, (payload) => post({ type: 'chunk', ...tag, payload }));
     } catch (error) {
-      post({ type: 'error', error: error.message });
+      if (!controller.signal.aborted || error?.message === 'Analysis request timed out.') {
+        post({ type: 'error', ...tag, error: error.message });
+      }
     } finally {
       clearTimeout(timer);
+      activeControllers.delete(controller);
       if (requests.get(key) === request) requests.delete(key);
     }
   }
@@ -223,6 +250,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     await chrome.tabs.sendMessage(tab.id, { type: 'toggle-overlay' });
   } catch (_error) {
     try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', files: ['page-fen-bridge.js'] }).catch(() => {});
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['overlay.js'] });
       await chrome.tabs.sendMessage(tab.id, { type: 'toggle-overlay' });
     } catch (_injectionError) {

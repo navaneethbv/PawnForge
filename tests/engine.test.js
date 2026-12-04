@@ -16,7 +16,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
   if (line === 'isready') console.log('readyok');
   if (line === 'crash') process.exit(1);
   if (line === 'flood') setInterval(() => console.log('info depth 1'), 10);
-  if (line === 'search') timer = setInterval(() => console.log('info depth 1'), 10);
+  if (line.startsWith('go depth')) timer = setInterval(() => console.log('info depth 1'), 10);
   if (line === 'stop') { clearInterval(timer); timer = null; console.log('bestmove e2e4'); }
   if (line === 'probe') console.log('bestmove e2e4');
   if (line === 'pid') console.log('pid ' + process.pid);
@@ -107,7 +107,7 @@ test('aborts a UCI search with stop and keeps the same engine process alive', as
   const beforePid = await pidOf();
   const controller = new AbortController();
   const job = worker.run(async w => {
-    w.send('search');
+    w.send('go depth 20');
     while (true) await w.waitFor(() => true);
   }, controller.signal);
   setTimeout(() => controller.abort(new Error('move changed')), 50);
@@ -115,4 +115,19 @@ test('aborts a UCI search with stop and keeps the same engine process alive', as
   const afterPid = await pidOf();
   assert.equal(afterPid, beforePid, 'graceful stop should reuse the warm process instead of respawning');
   assert.equal(await probe(worker), 'bestmove e2e4');
+});
+
+test('aborts a non-search job without waiting for bestmove or restarting the engine', async t => {
+  const worker = await fixture(t);
+  const pidOf = () => worker.run(async w => { w.send('pid'); return w.waitFor(line => line.startsWith('pid ')); });
+  const beforePid = await pidOf();
+  const controller = new AbortController();
+  const job = worker.run(async w => {
+    await w.waitFor(() => false);
+  }, controller.signal);
+  setTimeout(() => controller.abort(new Error('cancelled idle job')), 20);
+  const started = Date.now();
+  await assert.rejects(job, /cancelled idle job/);
+  assert.ok(Date.now() - started < 150, 'non-search abort should not wait for a 200ms bestmove timeout');
+  assert.equal(await pidOf(), beforePid, 'non-search abort should keep the same process alive');
 });

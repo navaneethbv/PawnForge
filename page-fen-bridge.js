@@ -1,6 +1,7 @@
 /**
  * Runs in the page's MAIN world to read exact FENs from site objects (such as chess.com's
- * wc-chess-board) synchronously on demand, avoiding per-poll chrome.scripting.executeScript IPC.
+ * wc-chess-board) synchronously on demand via CustomEvent, without mutating page DOM attributes
+ * or invoking per-poll chrome.scripting.executeScript IPC.
  */
 (() => {
   if (window.__pawnforge_fen_bridge_loaded) return;
@@ -42,8 +43,9 @@
     return values.find(hasFenPrefix) || '';
   }
 
-  document.documentElement.dataset.pawnforgeFenBridge = '1';
-  document.addEventListener('pawnforge:get-fen', () => {
-    document.documentElement.dataset.pawnforgeFen = readFen();
+  document.addEventListener('pawnforge:get-fen', (event) => {
+    const replyEvent = event?.detail;
+    if (typeof replyEvent !== 'string' || !replyEvent.startsWith('pawnforge:fen:')) return;
+    document.dispatchEvent(new CustomEvent(replyEvent, { detail: readFen() }));
   });
 })();

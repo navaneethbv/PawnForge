@@ -14,7 +14,7 @@ export class EngineWorker {
 
   start() {
     const proc = spawn(this.binary);
-    const session = { proc, lines: [], buffer: '', waiters: new Set(), error: null, jobAbort: null, ready: false };
+    const session = { proc, lines: [], buffer: '', waiters: new Set(), error: null, jobAbort: null, ready: false, searching: false };
     this.session = session;
     const fail = (error) => {
       session.error = error;
@@ -28,7 +28,9 @@ export class EngineWorker {
       session.buffer += data.toString();
       const lines = session.buffer.split(/\r?\n/);
       session.buffer = lines.pop();
-      session.lines.push(...lines.map((line) => line.trim()).filter(Boolean));
+      const ready = lines.map((line) => line.trim()).filter(Boolean);
+      if (ready.some((line) => line.startsWith('bestmove'))) session.searching = false;
+      session.lines.push(...ready);
       for (const wake of session.waiters) wake();
     });
     this.send('uci');
@@ -40,6 +42,7 @@ export class EngineWorker {
   send(command) {
     const session = this.session;
     if (!session || session.error) throw session?.error || new Error('Engine stopped');
+    if (command.startsWith('go ') && !command.startsWith('go perft')) session.searching = true;
     session.proc.stdin.write(`${command}\n`);
   }
 
@@ -62,7 +65,8 @@ export class EngineWorker {
   }
 
   // Interrupts an active search with UCI `stop`, waits for `bestmove` so no search output can
-  // leak into the next job, then drains to `readyok`; falls back to SIGKILL if unresponsive.
+  // leak into the next job, then drains to `readyok`; skips `stop` when no search is active so
+  // non-search jobs (such as perft) recover immediately without restarting the process.
   async gracefulStop(error, graceMs = 200) {
     const session = this.session;
     if (!session || session.error || !session.ready) {
@@ -71,8 +75,11 @@ export class EngineWorker {
     }
     session.jobAbort = null;
     try {
-      this.send('stop');
-      await this.waitFor((line) => line.startsWith('bestmove'), graceMs);
+      if (session.searching) {
+        this.send('stop');
+        await this.waitFor((line) => line.startsWith('bestmove'), graceMs);
+        session.searching = false;
+      }
       this.send('isready');
       await this.waitFor((line) => line === 'readyok', graceMs);
     } catch {
@@ -135,7 +142,7 @@ export class EngineWorker {
       signal?.removeEventListener('abort', cancelQueued);
       this.pending -= 1;
     });
-    this.queue = job.catch(() => {});
+    this.queue = job.catch(() => { });
     return result;
   }
 }

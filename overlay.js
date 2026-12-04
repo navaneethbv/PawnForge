@@ -574,8 +574,6 @@
   }
 
   function effectiveMultiPv() {
-    if (weakerEl.checked) return Math.max(multiPv, 3);
-    if (minimized && !multiArrows) return 1;
     return multiPv;
   }
 
@@ -936,16 +934,23 @@
   }
 
   function readBridgedMainWorldFen() {
-    if (document.documentElement.dataset.pawnforgeFenBridge !== '1') return undefined;
-    document.dispatchEvent(new Event('pawnforge:get-fen'));
-    const raw = document.documentElement.dataset.pawnforgeFen || '';
-    delete document.documentElement.dataset.pawnforgeFen;
-    return normaliseFen(raw);
+    const replyEvent = `pawnforge:fen:${crypto.getRandomValues(new Uint32Array(2)).join('-')}`;
+    let responded = false;
+    let raw = '';
+    const onReply = (event) => {
+      responded = true;
+      raw = typeof event?.detail === 'string' ? event.detail : '';
+    };
+    document.addEventListener(replyEvent, onReply, { once: true });
+    try {
+      document.dispatchEvent(new CustomEvent('pawnforge:get-fen', { detail: replyEvent }));
+    } finally {
+      document.removeEventListener(replyEvent, onReply);
+    }
+    return { responded, fen: responded ? normaliseFen(raw) : null };
   }
 
-  function readSameWorldFen() {
-    const bridged = readBridgedMainWorldFen();
-    if (bridged) return bridged;
+  function readIsolatedWorldFen() {
     const candidates = [
       typeof root.game?.fen === 'function' ? root.game.fen() : null,
       typeof root.chess?.fen === 'function' ? root.chess.fen() : null,
@@ -957,11 +962,19 @@
     return candidates.map(normaliseFen).find(Boolean) || null;
   }
 
+  function readSameWorldFen() {
+    const bridged = readBridgedMainWorldFen();
+    if (bridged.fen) return bridged.fen;
+    return readIsolatedWorldFen();
+  }
+
   function readPageFen() {
-    const sameWorld = readSameWorldFen();
-    // If the MAIN-world bridge is loaded, readSameWorldFen already checked MAIN-world objects synchronously.
-    if (sameWorld || document.documentElement.dataset.pawnforgeFenBridge === '1' || !isExtension || !extensionRuntime?.sendMessage) {
-      return Promise.resolve(sameWorld);
+    const bridged = readBridgedMainWorldFen();
+    if (bridged.fen) return Promise.resolve(bridged.fen);
+    const isolated = readIsolatedWorldFen();
+    // If the MAIN-world bridge responded with no FEN, skip the executeScript IPC round-trip.
+    if (isolated || bridged.responded || !isExtension || !extensionRuntime?.sendMessage) {
+      return Promise.resolve(isolated);
     }
     if (!extensionContextAlive()) {
       shutdown();
@@ -1620,7 +1633,7 @@
         }
       }
     } finally {
-      await reader.cancel().catch(() => {});
+      await reader.cancel().catch(() => { });
     }
   }
 
@@ -1642,7 +1655,7 @@
     }
     const cancel = () => {
       try {
-        extensionRuntime.sendMessage({ type: 'cancel-analysis', channel, requestId: relayId }).catch(() => {});
+        extensionRuntime.sendMessage({ type: 'cancel-analysis', channel, requestId: relayId }).catch(() => { });
       } catch { /* An orphaned extension has no relay left to cancel. */ }
     };
     signal.addEventListener('abort', cancel, { once: true });
@@ -2028,6 +2041,7 @@
     const cached = !force ? getCachedPosition(cacheKey) : null;
     if (cached) {
       failedAnalysis = null;
+      clearAnalysisUi({ keepEvalBar: true, keepVerdict: Boolean(instantVerdict) });
       renderPositionResult(snapshot, cached);
       return;
     }
@@ -2118,6 +2132,8 @@
   }
 
   async function refreshPosition(snapshot, checkedVersion) {
+    // Approximate DOM boards can change turn outside the observed board (move list / clock).
+    if (snapshot.approximate) return detectCurrentPosition();
     const fen = manualFen || readSameWorldFen();
     if (fen && fen !== snapshot.fen) return { ...snapshot, fen };
     if (boardVersion !== checkedVersion || (!fen && snapshot.source === 'page FEN')) {
@@ -2226,7 +2242,7 @@
       extensionStorage.set({
         endpoint, depth, multiPv, movetime, multiArrows, onlyMyTurn, minimized, botMode, pieceScoreFormat, hudPosition,
         pieceScores: pieceScoresEnabled, approximate: approximateEl.checked, weaker: weakerEl.checked
-      }).catch(() => {});
+      }).catch(() => { });
     } catch (_error) {
       // The extension was reloaded; the next poll shuts this orphaned instance down.
     }
@@ -2366,7 +2382,19 @@
   });
   weakerEl.addEventListener('change', () => {
     editedSettings.add('weaker');
+    let linesChanged = false;
+    if (weakerEl.checked && multiPv < 3) {
+      multiPv = 3;
+      linesEl.value = '3';
+      editedSettings.add('multiPv');
+      linesChanged = true;
+    }
     persistSettings();
+    if (linesChanged) {
+      lastPositionKey = '';
+      void analyzePosition(true);
+      return;
+    }
     // Re-rank the lines already on screen; no new engine request is needed.
     selectedMove = null;
     if (activeCandidates.length) renderCandidates(activeCandidates);
@@ -2403,6 +2431,11 @@
     if (!MULTI_PV_CHOICES.has(value)) return;
     multiPv = value;
     editedSettings.add('multiPv');
+    if (multiPv < 3 && multiArrows) {
+      multiArrows = false;
+      multiArrowsEl.checked = false;
+      editedSettings.add('multiArrows');
+    }
     persistSettings();
     lastPositionKey = '';
     void analyzePosition(true);
@@ -2420,7 +2453,19 @@
   multiArrowsEl.addEventListener('change', () => {
     multiArrows = multiArrowsEl.checked;
     editedSettings.add('multiArrows');
+    let linesChanged = false;
+    if (multiArrows && multiPv < 3) {
+      multiPv = 3;
+      linesEl.value = '3';
+      editedSettings.add('multiPv');
+      linesChanged = true;
+    }
     persistSettings();
+    if (linesChanged) {
+      lastPositionKey = '';
+      void analyzePosition(true);
+      return;
+    }
     updatePointerPositions();
   });
   onlyMyTurnEl.addEventListener('change', () => {

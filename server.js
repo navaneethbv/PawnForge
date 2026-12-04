@@ -230,7 +230,7 @@ class EnginePool {
     if (!this.enabled || this.workers.length === 0) {
       throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
     }
-    if (interactive && this.interactiveWorker && this.interactiveWorker.pending === 0) {
+    if (interactive && this.interactiveWorker?.pending === 0) {
       return this.interactiveWorker;
     }
     let hash = 0;
@@ -283,20 +283,16 @@ class EnginePool {
     this.cancelPonder();
     const controller = new AbortController();
     this.ponderControllers.add(controller);
+    const ponder = (nextFen) => this.analyzePosition({
+      fen: nextFen, depth, multipv, movetime, sessionId,
+      interactive: true, isPonder: true, signal: controller.signal
+    });
     void (async () => {
       try {
-        for (const nextFen of nextFens) {
-          if (controller.signal.aborted || this.hasActiveWork()) break;
-          await this.analyzePosition({
-            fen: nextFen,
-            depth,
-            multipv,
-            movetime,
-            sessionId,
-            interactive: true,
-            isPonder: true,
-            signal: controller.signal
-          });
+        if (this.hasActiveWork()) return;
+        await ponder(nextFens[0]);
+        if (nextFens[1] && !controller.signal.aborted && !this.hasActiveWork()) {
+          await ponder(nextFens[1]);
         }
       } catch {
         // Ponder cancellations or errors are silent.
@@ -456,41 +452,24 @@ async function analyzePositionRequest(req, res, signal) {
     ? body.settings.sessionId
     : null;
   if (body.settings?.square !== undefined) {
-    if (body.stream !== true) {
-      return sendJson(res, 200, await analyzePieceMoves(fen, body.settings.square, depth, signal, { movetime, sessionId }));
-    }
-    res.writeHead(200, {
-      ...SECURITY_HEADERS,
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive'
-    });
-    try {
-      const result = await analyzePieceMoves(fen, body.settings.square, depth, signal, {
-        movetime,
-        sessionId,
-        onDepth: (completed, partialResult) => {
-          if (res.destroyed) return;
-          res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: partialResult })}\n\n`);
-        }
-      });
-      if (res.destroyed) return undefined;
-      res.write(`data: ${JSON.stringify({ type: 'final', result })}\n\n`);
-      return res.end();
-    } catch (error) {
-      if (res.destroyed) return undefined;
-      res.write(`data: ${JSON.stringify({ type: 'error', error: error.message || 'Engine error.' })}\n\n`);
-      return res.end();
-    }
+    const search = (onDepth) => analyzePieceMoves(fen, body.settings.square, depth, signal, { movetime, sessionId, onDepth });
+    if (body.stream === true) return streamPositionResult(res, depth, search);
+    return sendJson(res, 200, await search());
   }
   const multipv = requireInteger(body.settings?.multiPv, { name: 'multiPv', defaultValue: 3, min: 1, max: 5 });
   const interactive = Boolean(sessionId || body.stream === true);
-  if (body.stream !== true) {
-    const result = await pool.analyzePosition({ fen, signal, depth, multipv, movetime, sessionId, interactive });
-    if (body.ponder === true) pool.schedulePonder({ fen, topMoves: result.topMoves, depth, multipv, movetime, sessionId });
-    return sendJson(res, 200, result);
+  const options = { fen, depth, multipv, movetime, sessionId };
+  const search = (onDepth) => pool.analyzePosition({ ...options, signal, interactive, onDepth });
+  const ponder = (result) => pool.schedulePonder({ ...options, topMoves: result.topMoves });
+  if (body.stream === true) {
+    return streamPositionResult(res, depth, search, body.ponder === false ? null : ponder);
   }
+  const result = await search();
+  if (body.ponder === true) ponder(result);
+  return sendJson(res, 200, result);
+}
 
+async function streamPositionResult(res, depth, search, afterFinal) {
   res.writeHead(200, {
     ...SECURITY_HEADERS,
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -498,23 +477,14 @@ async function analyzePositionRequest(req, res, signal) {
     Connection: 'keep-alive'
   });
   try {
-    const result = await pool.analyzePosition({
-      fen,
-      signal,
-      depth,
-      multipv,
-      movetime,
-      sessionId,
-      interactive,
-      onDepth: (completed, partialResult) => {
-        if (res.destroyed) return;
-        res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: partialResult })}\n\n`);
-      }
+    const result = await search((completed, partialResult) => {
+      if (res.destroyed) return;
+      res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: partialResult })}\n\n`);
     });
     if (res.destroyed) return undefined;
     res.write(`data: ${JSON.stringify({ type: 'final', result })}\n\n`);
     res.end();
-    if (body.ponder !== false) pool.schedulePonder({ fen, topMoves: result.topMoves, depth, multipv, movetime, sessionId });
+    afterFinal?.(result);
     return undefined;
   } catch (error) {
     if (res.destroyed) return undefined;

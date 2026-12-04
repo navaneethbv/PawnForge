@@ -2,12 +2,12 @@ const requests = new Map();
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
 // Only forward settings the overlay offers; anything else falls back to the fast default.
-const ALLOWED_DEPTHS = [8, 12, 16, 20];
-const ALLOWED_MULTI_PV = [1, 3, 5];
-const ALLOWED_MOVETIMES = [150, 300, 500, 1000];
+const ALLOWED_DEPTHS = new Set([8, 12, 16, 20]);
+const ALLOWED_MULTI_PV = new Set([1, 3, 5]);
+const ALLOWED_MOVETIMES = new Set([150, 300, 500, 1000]);
 function engineSettings(settings) {
-  const depth = ALLOWED_DEPTHS.includes(settings?.depth) ? settings.depth : 8;
-  const movetime = ALLOWED_MOVETIMES.includes(settings?.movetime) ? settings.movetime : undefined;
+  const depth = ALLOWED_DEPTHS.has(settings?.depth) ? settings.depth : 8;
+  const movetime = ALLOWED_MOVETIMES.has(settings?.movetime) ? settings.movetime : undefined;
   const sessionId = typeof settings?.sessionId === 'string' && settings.sessionId.length > 0 && settings.sessionId.length <= 80
     ? settings.sessionId
     : undefined;
@@ -19,7 +19,7 @@ function engineSettings(settings) {
   if (typeof settings?.square === 'string' && /^[a-h][1-8]$/.test(settings.square)) {
     return { depth: Math.min(depth, 16), square: settings.square, ...extra };
   }
-  const multiPv = ALLOWED_MULTI_PV.includes(settings?.multiPv) ? settings.multiPv : 5;
+  const multiPv = ALLOWED_MULTI_PV.has(settings?.multiPv) ? settings.multiPv : 5;
   return { depth, multiPv, ...extra };
 }
 

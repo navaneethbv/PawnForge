@@ -103,7 +103,7 @@ export class EngineWorker {
       if (Date.now() >= deadline) throw Object.assign(new Error('Engine queue timeout'), { statusCode: 503 });
       let timer;
       const abort = () => {
-        if (!this.session || !this.session.ready) {
+        if (!this.session?.ready) {
           this.stop(signal.reason);
           return;
         }

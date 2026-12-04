@@ -18,7 +18,8 @@
       };
       const board = boards.length === 1 ? boards[0] : boards.toSorted((a, b) => area(b) - area(a))[0];
       return typeof board?.game?.getFEN === 'function' ? board.game.getFEN() : null;
-    } catch (_error) {
+    } catch {
+      // Site-owned board getters can throw during initialization. Try the other FEN sources.
       return null;
     }
   }

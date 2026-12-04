@@ -43,10 +43,10 @@
   const DEPTH_CHOICES = [8, 12, 16, 20];
   let depth = DEPTH_CHOICES[0];
   // Candidate lines requested per position (1, 3, or 5).
-  const MULTI_PV_CHOICES = [1, 3, 5];
+  const MULTI_PV_CHOICES = new Set([1, 3, 5]);
   let multiPv = 5;
   // Optional time cap in ms (0 = depth-only).
-  const MOVETIME_CHOICES = [0, 150, 300, 500, 1000];
+  const MOVETIME_CHOICES = new Set([0, 150, 300, 500, 1000]);
   let movetime = 0;
   let multiArrows = false;
   let onlyMyTurn = false;
@@ -663,7 +663,7 @@
     return rect && rect.width >= 160 && rect.height >= 160 && rect.width / rect.height > 0.72 && rect.width / rect.height < 1.38;
   }
 
-  function findBoardModel() {
+  function cachedBoardModel() {
     if (cachedBoardElement?.isConnected && !cachedBoardElement.closest?.('#pawnforge-hud')) {
       const rect = cachedBoardElement.getBoundingClientRect();
       if (isSquareBoard(rect)) {
@@ -674,6 +674,12 @@
       }
       cachedBoardElement = null;
     }
+    return null;
+  }
+
+  function findBoardModel() {
+    const cached = cachedBoardModel();
+    if (cached) return cached;
     const selectors = [
       'wc-chess-board',
       'chess-board',
@@ -1549,9 +1555,7 @@
       for (const handler of handlers) handler.reject(new Error(reason));
     });
     port.onMessage.addListener((message) => {
-      const handler = message?.requestId !== undefined
-        ? streamHandlers.get(message.requestId)
-        : (streamHandlers.size === 1 ? streamHandlers.values().next().value : null);
+      const handler = streamHandlerFor(message);
       if (!handler) return;
       const event = message?.type === 'chunk' ? message.payload : message;
       if (event?.type === 'partial') handler.onPartial(event.result, event.depth, event.targetDepth);
@@ -1559,6 +1563,12 @@
       if (event?.type === 'error') handler.reject(new Error(event.error || 'Engine error.'));
     });
     return port;
+  }
+
+  function streamHandlerFor(message) {
+    if (message?.requestId !== undefined) return streamHandlers.get(message.requestId);
+    if (streamHandlers.size === 1) return streamHandlers.values().next().value;
+    return null;
   }
 
   function streamPortRequest(payload, { channel, relayId, controller, onPartial }) {
@@ -2033,17 +2043,7 @@
       await runPositionAnalysis(snapshot, requestId, checkedVersion, cacheKey);
       if (requestId === analysisRequest) failedAnalysis = null;
     } catch (error) {
-      if (isExtension && !extensionContextAlive()) {
-        shutdown();
-        return;
-      }
-      if (error?.name === 'AbortError' || requestId !== analysisRequest) return;
-      lastPositionKey = '';
-      const delay = Math.min(failedAnalysis ? failedAnalysis.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
-      failedAnalysis = { fen: snapshot.fen, delay, retryAt: Date.now() + delay };
-      clearAnalysisUi();
-      setMessage('Engine unavailable. Start PawnForge and check the endpoint.');
-      setHint(`${error?.message || endpoint} · Retrying in ${delay / 1000}s. Choose Analyze to retry now.`);
+      handlePositionError(error, requestId, snapshot);
     } finally {
       analysisInFlight = false;
       if (pendingAnalysis && active) {
@@ -2052,6 +2052,20 @@
         void analyzePosition(pending.force, { optIn: pending.optIn });
       }
     }
+  }
+
+  function handlePositionError(error, requestId, snapshot) {
+    if (isExtension && !extensionContextAlive()) {
+      shutdown();
+      return;
+    }
+    if (error?.name === 'AbortError' || requestId !== analysisRequest) return;
+    lastPositionKey = '';
+    const delay = Math.min(failedAnalysis ? failedAnalysis.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
+    failedAnalysis = { fen: snapshot.fen, delay, retryAt: Date.now() + delay };
+    clearAnalysisUi();
+    setMessage('Engine unavailable. Start PawnForge and check the endpoint.');
+    setHint(`${error?.message || endpoint} · Retrying in ${delay / 1000}s. Choose Analyze to retry now.`);
   }
 
   async function runPositionAnalysis(snapshot, requestId, checkedVersion, cacheKey) {
@@ -2083,14 +2097,7 @@
       }
     });
     if (!active || requestId !== analysisRequest) return;
-    // Only re-read the board when DOM mutations happened or when the source can change outside the board.
-    let latestSnapshot = snapshot;
-    const sameWorldNow = !manualFen ? readSameWorldFen() : manualFen;
-    if (sameWorldNow && sameWorldNow !== snapshot.fen) {
-      latestSnapshot = { ...snapshot, fen: sameWorldNow };
-    } else if (boardVersion !== checkedVersion || (!sameWorldNow && snapshot.source === 'page FEN')) {
-      latestSnapshot = await detectCurrentPosition();
-    }
+    const latestSnapshot = await refreshPosition(snapshot, checkedVersion);
     if (!active || requestId !== analysisRequest) return;
     if (latestSnapshot?.fen !== snapshot.fen) {
       restartChangedPosition(latestSnapshot);
@@ -2102,6 +2109,15 @@
     }
     if (play) renderBotResult(data, play);
     else renderPositionResult(latestSnapshot, data);
+  }
+
+  async function refreshPosition(snapshot, checkedVersion) {
+    const fen = manualFen || readSameWorldFen();
+    if (fen && fen !== snapshot.fen) return { ...snapshot, fen };
+    if (boardVersion !== checkedVersion || (!fen && snapshot.source === 'page FEN')) {
+      return detectCurrentPosition();
+    }
+    return snapshot;
   }
 
   function restartChangedPosition(snapshot) {
@@ -2174,8 +2190,8 @@
       apply('weaker', isBoolean, (value) => { weakerEl.checked = value; });
       apply('minimized', isBoolean, setMinimized);
       apply('depth', (value) => DEPTH_CHOICES.includes(value), (value) => { depth = value; });
-      apply('multiPv', (value) => MULTI_PV_CHOICES.includes(value), (value) => { multiPv = value; });
-      apply('movetime', (value) => MOVETIME_CHOICES.includes(value), (value) => { movetime = value; });
+      apply('multiPv', (value) => MULTI_PV_CHOICES.has(value), (value) => { multiPv = value; });
+      apply('movetime', (value) => MOVETIME_CHOICES.has(value), (value) => { movetime = value; });
       apply('multiArrows', isBoolean, (value) => { multiArrows = value; });
       apply('onlyMyTurn', isBoolean, (value) => { onlyMyTurn = value; });
       apply('botMode', (value) => BOT_MODES.includes(value), (value) => { botMode = value; });
@@ -2378,7 +2394,7 @@
   });
   linesEl.addEventListener('change', () => {
     const value = Number(linesEl.value);
-    if (!MULTI_PV_CHOICES.includes(value)) return;
+    if (!MULTI_PV_CHOICES.has(value)) return;
     multiPv = value;
     editedSettings.add('multiPv');
     persistSettings();
@@ -2387,7 +2403,7 @@
   });
   movetimeEl.addEventListener('change', () => {
     const value = Number(movetimeEl.value);
-    if (!MOVETIME_CHOICES.includes(value)) return;
+    if (!MOVETIME_CHOICES.has(value)) return;
     movetime = value;
     editedSettings.add('movetime');
     persistSettings();

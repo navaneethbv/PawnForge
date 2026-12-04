@@ -6,7 +6,13 @@
   if (window.__pawnforge_fen_bridge_loaded) return;
   window.__pawnforge_fen_bridge_loaded = true;
 
-  const FEN_RE = /^[^\s/]+(?:\/[^\s/]+){7} [wb] /;
+  function hasFenPrefix(value) {
+    if (typeof value !== 'string') return false;
+    const [placement, turn, rest] = value.trim().split(' ', 3);
+    if (rest === undefined || (turn !== 'w' && turn !== 'b')) return false;
+    const ranks = placement.split('/');
+    return ranks.length === 8 && ranks.every((rank) => rank.length > 0 && !/\s/.test(rank));
+  }
 
   function readChessComBoard() {
     try {
@@ -33,7 +39,7 @@
       document.querySelector('input#fenInput, input[name="fen"], input.fen')?.value,
       ...[...document.querySelectorAll('.pair input.copyable')].map((input) => input.value)
     ];
-    return values.find((value) => typeof value === 'string' && FEN_RE.test(value.trim())) || '';
+    return values.find(hasFenPrefix) || '';
   }
 
   document.documentElement.dataset.pawnforgeFenBridge = '1';

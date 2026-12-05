@@ -2226,6 +2226,10 @@
       pieceFormatEl.value = pieceScoreFormat;
       botModeEl.value = botMode;
       depthEl.value = String(depth);
+      if (multiPv < 3) {
+        multiArrows = false;
+        weakerEl.checked = false;
+      }
       linesEl.value = String(multiPv);
       movetimeEl.value = String(movetime);
       multiArrowsEl.checked = multiArrows;
@@ -2431,10 +2435,16 @@
     if (!MULTI_PV_CHOICES.has(value)) return;
     multiPv = value;
     editedSettings.add('multiPv');
-    if (multiPv < 3 && multiArrows) {
-      multiArrows = false;
-      multiArrowsEl.checked = false;
-      editedSettings.add('multiArrows');
+    if (multiPv < 3) {
+      if (multiArrows) {
+        multiArrows = false;
+        multiArrowsEl.checked = false;
+        editedSettings.add('multiArrows');
+      }
+      if (weakerEl.checked) {
+        weakerEl.checked = false;
+        editedSettings.add('weaker');
+      }
     }
     persistSettings();
     lastPositionKey = '';

@@ -10,6 +10,12 @@ export class EngineWorker {
     this.pending = 0;
     this.queue = Promise.resolve();
     this.session = null;
+    this.resetActiveDeadline = null;
+  }
+
+  // Refreshes the running job's deadline (e.g. when a user request adopts an in-flight ponder).
+  resetDeadline() {
+    this.resetActiveDeadline?.();
   }
 
   start() {
@@ -120,7 +126,12 @@ export class EngineWorker {
       signal?.addEventListener('abort', abort, { once: true });
       try {
         if (!this.session || this.session.error) { this.stop(); this.start(); }
-        timer = setTimeout(() => this.stop(new Error('Engine job deadline exceeded')), deadline - Date.now());
+        const armTimer = (ms) => {
+          clearTimeout(timer);
+          timer = setTimeout(() => this.stop(new Error('Engine job deadline exceeded')), ms);
+        };
+        armTimer(deadline - Date.now());
+        this.resetActiveDeadline = () => armTimer(this.timeoutMs);
         if (!this.session.ready) {
           await this.waitFor((line) => line === 'uciok');
           await this.waitFor((line) => line === 'readyok');
@@ -133,6 +144,7 @@ export class EngineWorker {
         throw error;
       } finally {
         clearTimeout(timer);
+        this.resetActiveDeadline = null;
         if (this.session) this.session.jobAbort = null;
         signal?.removeEventListener('abort', abort);
       }

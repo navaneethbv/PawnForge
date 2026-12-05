@@ -262,12 +262,13 @@ class EnginePool {
     let preemptedWorker = null;
     if (!isPonder) {
       // If a background ponder is already searching this exact position, adopt its in-flight search
-      // instead of throwing away the work.
-      if (!movetime && this.activePonder?.key === key) {
+      // instead of throwing away the work, refreshing its deadline so a late takeover gets a full budget.
+      if (!movetime && !worker && this.activePonder?.key === key) {
         const adopted = this.activePonder;
         this.activePonder = null;
         this.ponderSequenceController?.abort(new Error('Ponder adopted by user request'));
         this.ponderSequenceController = null;
+        adopted.worker.resetDeadline();
         if (onDepth) adopted.onDepthListeners.add(onDepth);
         const onAbort = () => adopted.controller.abort(signal.reason);
         signal?.addEventListener('abort', onAbort, { once: true });

@@ -30,6 +30,19 @@
         "*://*.chess.org/*"
       ],
       "js": [
+        "page-fen-bridge.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://*.chess.com/*",
+        "*://*.lichess.org/*",
+        "*://*.chesstempo.com/*",
+        "*://*.chess.org/*"
+      ],
+      "js": [
         "overlay.js"
       ],
       "run_at": "document_idle"

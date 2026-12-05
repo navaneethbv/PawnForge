@@ -645,7 +645,8 @@ test('selecting a piece on an analysis board scores every move it can make', asy
   const markers = page.locator('[data-pawnforge-pointer="piece-move"]');
   await expect(markers).toHaveCount(4);
   const pieceRequest = requests.find((body) => body.settings?.square);
-  expect(pieceRequest).toEqual({ fen: blackToMove, settings: { depth: 8, square: 'd7' } });
+  expect(pieceRequest).toMatchObject({ fen: blackToMove, settings: { depth: 8, square: 'd7' }, stream: true });
+  expect(typeof pieceRequest.settings.sessionId).toBe('string');
   await expect(page.locator('[data-pawnforge-pointer="piece-origin"]')).toHaveAttribute('data-square', 'd7');
 
   // Scores are for the side moving by default; categories follow the loss against the best move.

@@ -10,11 +10,17 @@ export class EngineWorker {
     this.pending = 0;
     this.queue = Promise.resolve();
     this.session = null;
+    this.resetActiveDeadline = null;
+  }
+
+  // Refreshes the running job's deadline (e.g. when a user request adopts an in-flight ponder).
+  resetDeadline() {
+    this.resetActiveDeadline?.();
   }
 
   start() {
     const proc = spawn(this.binary);
-    const session = { proc, lines: [], buffer: '', waiters: new Set(), error: null, ready: false };
+    const session = { proc, lines: [], buffer: '', waiters: new Set(), error: null, jobAbort: null, ready: false, searching: false };
     this.session = session;
     const fail = (error) => {
       session.error = error;
@@ -28,7 +34,9 @@ export class EngineWorker {
       session.buffer += data.toString();
       const lines = session.buffer.split(/\r?\n/);
       session.buffer = lines.pop();
-      session.lines.push(...lines.map((line) => line.trim()).filter(Boolean));
+      const ready = lines.map((line) => line.trim()).filter(Boolean);
+      if (ready.some((line) => line.startsWith('bestmove'))) session.searching = false;
+      session.lines.push(...ready);
       for (const wake of session.waiters) wake();
     });
     this.send('uci');
@@ -40,6 +48,7 @@ export class EngineWorker {
   send(command) {
     const session = this.session;
     if (!session || session.error) throw session?.error || new Error('Engine stopped');
+    if (command.startsWith('go ') && !command.startsWith('go perft')) session.searching = true;
     session.proc.stdin.write(`${command}\n`);
   }
 
@@ -48,6 +57,7 @@ export class EngineWorker {
     const deadline = Date.now() + timeoutMs;
     while (true) {
       if (session.error) throw session.error;
+      if (session.jobAbort) throw session.jobAbort;
       const index = session.lines.findIndex(predicate);
       if (index >= 0) return session.lines.splice(0, index + 1).at(-1);
       const remaining = deadline - Date.now();
@@ -57,6 +67,29 @@ export class EngineWorker {
         const timer = setTimeout(() => { session.waiters.delete(wake); reject(new Error('Engine timeout')); }, remaining);
         session.waiters.add(wake);
       });
+    }
+  }
+
+  // Interrupts an active search with UCI `stop`, waits for `bestmove` so no search output can
+  // leak into the next job, then drains to `readyok`; skips `stop` when no search is active so
+  // non-search jobs (such as perft) recover immediately without restarting the process.
+  async gracefulStop(error, graceMs = 200) {
+    const session = this.session;
+    if (!session || session.error || !session.ready) {
+      this.stop(error);
+      return;
+    }
+    session.jobAbort = null;
+    try {
+      if (session.searching) {
+        this.send('stop');
+        await this.waitFor((line) => line.startsWith('bestmove'), graceMs);
+        session.searching = false;
+      }
+      this.send('isready');
+      await this.waitFor((line) => line === 'readyok', graceMs);
+    } catch {
+      this.stop(error);
     }
   }
 
@@ -82,11 +115,23 @@ export class EngineWorker {
       signal?.throwIfAborted();
       if (Date.now() >= deadline) throw Object.assign(new Error('Engine queue timeout'), { statusCode: 503 });
       let timer;
-      const abort = () => this.stop(signal.reason);
+      const abort = () => {
+        if (!this.session?.ready) {
+          this.stop(signal.reason);
+          return;
+        }
+        this.session.jobAbort = signal.reason || new Error('Engine job aborted');
+        for (const wake of this.session.waiters) wake();
+      };
       signal?.addEventListener('abort', abort, { once: true });
       try {
         if (!this.session || this.session.error) { this.stop(); this.start(); }
-        timer = setTimeout(() => this.stop(new Error('Engine job deadline exceeded')), deadline - Date.now());
+        const armTimer = (ms) => {
+          clearTimeout(timer);
+          timer = setTimeout(() => this.stop(new Error('Engine job deadline exceeded')), ms);
+        };
+        armTimer(deadline - Date.now());
+        this.resetActiveDeadline = () => armTimer(this.timeoutMs);
         if (!this.session.ready) {
           await this.waitFor((line) => line === 'uciok');
           await this.waitFor((line) => line === 'readyok');
@@ -94,10 +139,13 @@ export class EngineWorker {
         }
         return await task(this);
       } catch (error) {
-        this.stop(error);
+        if (signal?.aborted) await this.gracefulStop(error);
+        else this.stop(error);
         throw error;
       } finally {
         clearTimeout(timer);
+        this.resetActiveDeadline = null;
+        if (this.session) this.session.jobAbort = null;
         signal?.removeEventListener('abort', abort);
       }
     });
@@ -106,7 +154,7 @@ export class EngineWorker {
       signal?.removeEventListener('abort', cancelQueued);
       this.pending -= 1;
     });
-    this.queue = job.catch(() => {});
+    this.queue = job.catch(() => { });
     return result;
   }
 }

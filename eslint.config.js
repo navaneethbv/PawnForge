@@ -17,7 +17,7 @@ export default [
     languageOptions: { globals: globals.node },
   },
   {
-    files: ['src/**/*.js', 'overlay.js', 'background.js', 'tests/browser/**/*.js'],
+    files: ['src/**/*.js', 'overlay.js', 'background.js', 'page-fen-bridge.js', 'tests/browser/**/*.js'],
     languageOptions: { globals: { ...globals.browser, chrome: 'readonly' } },
   },
 ];

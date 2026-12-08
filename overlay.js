@@ -2319,6 +2319,19 @@
     }
   }
 
+  function onPageHide() {
+    if (analysisInFlight) lastPositionKey = '';
+    analysisRequest += 1;
+    analysisController?.abort();
+    pieceRequest += 1;
+    pieceController?.abort();
+    disconnectStreamPort();
+  }
+
+  function onPageShow(event) {
+    if (event.persisted && active) void analyzePosition(false);
+  }
+
   // Stops an instance whose extension context died or whose HUD was replaced by a newer instance.
   function shutdown() {
     if (!pollTimer && !hud.isConnected) return;
@@ -2341,6 +2354,8 @@
     window.removeEventListener('scroll', onViewportChange);
     window.removeEventListener('resize', onViewportChange);
     window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('pageshow', onPageShow);
     hudSizeObserver?.disconnect();
     document.removeEventListener('pointerdown', onBoardPointerDown, true);
     removePointers();
@@ -2586,6 +2601,8 @@
   window.addEventListener('scroll', onViewportChange, { passive: true });
   window.addEventListener('resize', onViewportChange, { passive: true });
   window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pageshow', onPageShow);
   hudSizeObserver = typeof ResizeObserver === 'function'
     ? new ResizeObserver(() => { if (hud.style.left) keepHudInViewport(); })
     : null;

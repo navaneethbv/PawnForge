@@ -145,6 +145,8 @@ chrome.runtime.onConnect?.addListener((port) => {
     try { port.postMessage(message); } catch { /* Port disconnected. */ }
   };
   port.onDisconnect.addListener(() => {
+    // Reading lastError prevents Chrome's "Unchecked runtime.lastError" when a tab enters bfcache.
+    void chrome.runtime.lastError;
     for (const controller of activeControllers) controller.abort();
     activeControllers.clear();
   });

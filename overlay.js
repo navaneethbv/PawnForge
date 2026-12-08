@@ -642,7 +642,34 @@
     return typeof value === 'string' ? value.toLowerCase() : '';
   }
 
+  // Where pieces name their own square (chess.com: square-<file><rank>), their rendered position
+  // shows which way the board faces, whatever markup the site uses to flip it.
+  function orientationFromPieceGeometry(board) {
+    const rect = board?.getBoundingClientRect?.();
+    if (!rect || rect.width < 8 || rect.height < 8) return null;
+    const size = rect.width / 8;
+    let white = 0;
+    let black = 0;
+    for (const element of board.querySelectorAll('[class*="square-"]')) {
+      const square = explicitSquare(element);
+      if (!square) continue;
+      const pieceRect = element.getBoundingClientRect();
+      if (pieceRect.width < size * 0.5 || pieceRect.width > size * 1.5 || pieceRect.height < size * 0.5 || pieceRect.height > size * 1.5) continue;
+      const x = Math.floor((pieceRect.left + pieceRect.width / 2 - rect.left) / size);
+      const y = Math.floor((pieceRect.top + pieceRect.height / 2 - rect.top) / (rect.height / 8));
+      const fileIndex = square.charCodeAt(0) - 97;
+      const rank = Number(square[1]);
+      if (x === fileIndex && y === 8 - rank) white += 1;
+      else if (x === 7 - fileIndex && y === rank - 1) black += 1;
+      if (white + black >= 6) break;
+    }
+    if (white === black) return null;
+    return black > white ? 'black' : 'white';
+  }
+
   function boardOrientation(board) {
+    const fromGeometry = orientationFromPieceGeometry(board);
+    if (fromGeometry) return fromGeometry;
     const flipped = board?.closest('.ct-board-squares')?.closest('chess-board')?.getAttribute('flipped');
     if (flipped && flipped !== 'false') return 'black';
     const elements = [board, board?.parentElement, board?.parentElement?.parentElement];

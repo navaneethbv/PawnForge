@@ -78,7 +78,7 @@ jobs:
     timeout-minutes: 20
     env:
       # Bench signature of the synced upstream commit; update it with every engine sync.
-      STOCKFISH_BENCH: '1291032'
+      STOCKFISH_BENCH: '2527516'
     defaults:
       run:
         working-directory: engine/Stockfish/src

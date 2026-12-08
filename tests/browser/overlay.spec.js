@@ -7,7 +7,7 @@ const blackToMove = `${board} b - - 0 1`;
 
 // Mirrors chess.com markup: pieces carry colour/type and square-<file><rank> classes, and
 // move-list rows include clock text, which the old row-text heuristic could not parse.
-async function chessComFixture(page, { moveList = true, highlights = [] } = {}) {
+async function chessComFixture(page, { moveList = true, highlights = [], flipped = false } = {}) {
   await page.setContent(`<!doctype html><html><body style="margin:0">
     <div class="board" style="position:relative;width:480px;height:480px"></div>
     <div class="move-list">
@@ -16,7 +16,7 @@ async function chessComFixture(page, { moveList = true, highlights = [] } = {}) 
         <span class="time">9 hrs</span>
       </div>
     </div></body></html>`);
-  await page.evaluate(({ placement, highlights }) => {
+  await page.evaluate(({ placement, highlights, flipped }) => {
     const boardEl = document.querySelector('.board');
     placement.split('/').forEach((row, rowIndex) => {
       let file = 1;
@@ -25,7 +25,9 @@ async function chessComFixture(page, { moveList = true, highlights = [] } = {}) 
         const piece = document.createElement('div');
         const color = token === token.toUpperCase() ? 'w' : 'b';
         piece.className = `piece ${color}${token.toLowerCase()} square-${file}${8 - rowIndex}`;
-        piece.style.cssText = `position:absolute;width:60px;height:60px;left:${(file - 1) * 60}px;top:${rowIndex * 60}px`;
+        const x = flipped ? 8 - file : file - 1;
+        const y = flipped ? 7 - rowIndex : rowIndex;
+        piece.style.cssText = `position:absolute;width:60px;height:60px;left:${x * 60}px;top:${y * 60}px`;
         boardEl.appendChild(piece);
         file += 1;
       }
@@ -35,7 +37,7 @@ async function chessComFixture(page, { moveList = true, highlights = [] } = {}) 
       highlight.className = `highlight square-${square}`;
       boardEl.appendChild(highlight);
     }
-  }, { placement: board, highlights });
+  }, { placement: board, highlights, flipped });
 }
 
 async function routeAnalysis(page) {
@@ -609,6 +611,24 @@ async function routePieceScores(page, pieceMoves, { bestCp = -10 } = {}) {
   });
   return requests;
 }
+
+// chess.com can flip the board with markup the overlay does not recognise; the pieces' rendered
+// squares still show the board is seen from Black, so the arrow must land on the real squares.
+test('draws the best-move arrow on a flipped chess.com board without a flip marker', async ({ page }) => {
+  await routeAnalysis(page);
+  await openSiteUrl(page, 'http://www.chess.com/play/computer');
+  await chessComFixture(page, { flipped: true });
+  await injectOverlay(page);
+  await page.locator('#pawnforge-approximate').check();
+  await expect(page.locator('#pawnforge-hud-candidates button').first()).toBeVisible();
+  // Seen from Black, h7 is the leftmost column, second row from the bottom; h6 is just above it.
+  const origin = await page.locator('[data-pawnforge-pointer="origin"]').boundingBox();
+  const target = await page.locator('[data-pawnforge-pointer="target"]').boundingBox();
+  expect(Math.floor((origin.x + origin.width / 2) / 60)).toBe(0);
+  expect(Math.floor((origin.y + origin.height / 2) / 60)).toBe(6);
+  expect(Math.floor((target.x + target.width / 2) / 60)).toBe(0);
+  expect(Math.floor((target.y + target.height / 2) / 60)).toBe(5);
+});
 
 // Centre of a square on the 480px chess.com fixture board, seen from White.
 function squareCentre(square) {

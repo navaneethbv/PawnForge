@@ -127,3 +127,42 @@ test('stream relay forwards partial updates and reports a missing final event', 
     { type: 'error', error: 'Analysis stream ended before completion.' }
   ]);
 });
+
+test('stream port disconnect reads runtime.lastError and aborts active requests', async () => {
+  let connect;
+  let handleMessage;
+  let onDisconnect;
+  let lastErrorRead = false;
+  let signal;
+  const chrome = {
+    runtime: {
+      get lastError() {
+        lastErrorRead = true;
+        return { message: 'The page keeping the extension port is moved into back/forward cache, so the message channel is closed.' };
+      },
+      onConnect: { addListener: listener => { connect = listener; } },
+      onMessage: { addListener: () => {} }
+    },
+    tabs: { onRemoved: { addListener: () => {} } },
+    action: { onClicked: { addListener: () => {} } }
+  };
+  vm.runInNewContext(await readFile('background.js', 'utf8'), {
+    chrome, URL, AbortController, TextDecoderStream, setTimeout, clearTimeout,
+    fetch: (_url, options) => new Promise((_resolve, reject) => {
+      signal = options.signal;
+      options.signal.addEventListener('abort', () => reject(options.signal.reason));
+    })
+  });
+  connect({
+    name: 'pawnforge-stream',
+    sender: { tab: { id: 1 } },
+    onDisconnect: { addListener: listener => { onDisconnect = listener; } },
+    onMessage: { addListener: listener => { handleMessage = listener; }, removeListener: () => {} },
+    postMessage: () => {}
+  });
+  const pending = handleMessage({ type: 'analyze-position', endpoint: 'http://127.0.0.1:4189/api/analyze/position' });
+  onDisconnect();
+  await pending;
+  assert.equal(lastErrorRead, true);
+  assert.equal(signal.aborted, true);
+});

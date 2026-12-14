@@ -78,6 +78,7 @@
   let pendingAnalysis = null;
   const instanceId = crypto.getRandomValues(new Uint32Array(4)).join('-');
   let pollTimer = 0;
+  let boardSizeObserver = null;
   let boardObserver = null;
   let boardObserveTarget = null;
   let cachedBoardElement = null;
@@ -1028,10 +1029,16 @@
 
   function observeBoard(element) {
     if (element === boardObserveTarget) return;
+    boardSizeObserver?.disconnect();
     boardObserver?.disconnect();
     boardObserver = null;
     boardObserveTarget = element;
     boardVersion += 1;
+    // Side panels can resize the board without a window resize or a new position.
+    if (element && typeof ResizeObserver === 'function') {
+      boardSizeObserver ??= new ResizeObserver(() => updatePointerPositions());
+      boardSizeObserver.observe(element);
+    }
     if (!element || typeof MutationObserver !== 'function') return;
     boardObserver = new MutationObserver(() => {
       boardVersion += 1;
@@ -1049,7 +1056,11 @@
   }
 
   async function detectCurrentPosition() {
-    if (manualFen) return { fen: manualFen, source: 'manual FEN', board: findBoardModel() };
+    if (manualFen) {
+      const board = findBoardModel();
+      observeBoard(board?.element ?? null);
+      return { fen: manualFen, source: 'manual FEN', board };
+    }
     const pageFen = await readPageFen();
     if (pageFen) {
       const board = findBoardModel();
@@ -2366,6 +2377,7 @@
     analysisRequest += 1;
     analysisController?.abort();
     disconnectStreamPort();
+    boardSizeObserver?.disconnect();
     boardObserver?.disconnect();
     boardObserver = null;
     boardObserveTarget = null;
@@ -2378,7 +2390,7 @@
     pollTimer = 0;
     window.removeEventListener('mousemove', onMouseMove);
     window.removeEventListener('mouseup', onMouseUp);
-    window.removeEventListener('scroll', onViewportChange);
+    window.removeEventListener('scroll', onViewportChange, true);
     window.removeEventListener('resize', onViewportChange);
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('pagehide', onPageHide);
@@ -2625,7 +2637,7 @@
   });
   window.addEventListener('mousemove', onMouseMove);
   window.addEventListener('mouseup', onMouseUp);
-  window.addEventListener('scroll', onViewportChange, { passive: true });
+  window.addEventListener('scroll', onViewportChange, { capture: true, passive: true });
   window.addEventListener('resize', onViewportChange, { passive: true });
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('pagehide', onPageHide);

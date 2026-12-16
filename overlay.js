@@ -646,7 +646,7 @@
   function median(values) {
     const sorted = values.toSorted((a, b) => a - b);
     const middle = Math.floor(sorted.length / 2);
-    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+    return sorted.length % 2 ? sorted.at(middle) : (sorted.at(middle - 1) + sorted.at(middle)) / 2;
   }
 
   // The board element's box minus its border and padding: some themes draw the squares inset.
@@ -656,11 +656,11 @@
     if (!computed || !element.offsetWidth || !element.offsetHeight) return rect;
     const scaleX = rect.width / element.offsetWidth;
     const scaleY = rect.height / element.offsetHeight;
-    const px = (name) => Number.parseFloat(computed[name]) || 0;
-    const left = rect.left + (px('borderLeftWidth') + px('paddingLeft')) * scaleX;
-    const right = rect.right - (px('borderRightWidth') + px('paddingRight')) * scaleX;
-    const top = rect.top + (px('borderTopWidth') + px('paddingTop')) * scaleY;
-    const bottom = rect.bottom - (px('borderBottomWidth') + px('paddingBottom')) * scaleY;
+    const px = (name) => Number.parseFloat(computed.getPropertyValue(name)) || 0;
+    const left = rect.left + (px('border-left-width') + px('padding-left')) * scaleX;
+    const right = rect.right - (px('border-right-width') + px('padding-right')) * scaleX;
+    const top = rect.top + (px('border-top-width') + px('padding-top')) * scaleY;
+    const bottom = rect.bottom - (px('border-bottom-width') + px('padding-bottom')) * scaleY;
     if (right - left < 8 || bottom - top < 8) return rect;
     return { left, top, right, bottom, width: right - left, height: bottom - top, x: left, y: top };
   }

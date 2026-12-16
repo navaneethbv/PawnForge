@@ -7,16 +7,16 @@ const blackToMove = `${board} b - - 0 1`;
 
 // Mirrors chess.com markup: pieces carry colour/type and square-<file><rank> classes, and
 // move-list rows include clock text, which the old row-text heuristic could not parse.
-async function chessComFixture(page, { moveList = true, highlights = [], flipped = false } = {}) {
+async function chessComFixture(page, { moveList = true, highlights = [], flipped = false, inset = 0 } = {}) {
   await page.setContent(`<!doctype html><html><body style="margin:0">
-    <div class="board" style="position:relative;width:480px;height:480px"></div>
+    <div class="board" style="position:relative;width:${480 + 2 * inset}px;height:${480 + 3 * inset}px"></div>
     <div class="move-list">
       <div class="main-line-row"><span>7.</span>
         ${moveList ? '<div class="node white-move main-line-ply selected"><span class="node-highlight-content selected">h4</span></div>' : '<div class="node white-move main-line-ply"><span>h4</span></div>'}
         <span class="time">9 hrs</span>
       </div>
     </div></body></html>`);
-  await page.evaluate(({ placement, highlights, flipped }) => {
+  await page.evaluate(({ placement, highlights, flipped, inset }) => {
     const boardEl = document.querySelector('.board');
     placement.split('/').forEach((row, rowIndex) => {
       let file = 1;
@@ -27,7 +27,7 @@ async function chessComFixture(page, { moveList = true, highlights = [], flipped
         piece.className = `piece ${color}${token.toLowerCase()} square-${file}${8 - rowIndex}`;
         const x = flipped ? 8 - file : file - 1;
         const y = flipped ? 7 - rowIndex : rowIndex;
-        piece.style.cssText = `position:absolute;width:60px;height:60px;left:${x * 60}px;top:${y * 60}px`;
+        piece.style.cssText = `position:absolute;width:60px;height:60px;left:${inset + x * 60}px;top:${inset + y * 60}px`;
         boardEl.appendChild(piece);
         file += 1;
       }
@@ -37,7 +37,7 @@ async function chessComFixture(page, { moveList = true, highlights = [], flipped
       highlight.className = `highlight square-${square}`;
       boardEl.appendChild(highlight);
     }
-  }, { placement: board, highlights, flipped });
+  }, { placement: board, highlights, flipped, inset });
 }
 
 async function routeAnalysis(page) {
@@ -628,6 +628,26 @@ test('draws the best-move arrow on a flipped chess.com board without a flip mark
   expect(Math.floor((origin.y + origin.height / 2) / 60)).toBe(6);
   expect(Math.floor((target.x + target.width / 2) / 60)).toBe(0);
   expect(Math.floor((target.y + target.height / 2) / 60)).toBe(5);
+});
+
+// A board element larger than its squares (a chess.com theme with an inset grid) must not stretch
+// the highlights away from the squares the pieces are drawn on.
+test('highlights land on the squares when the board element is larger than its grid', async ({ page }) => {
+  await routeAnalysis(page);
+  await openSiteUrl(page, 'http://www.chess.com/play/computer');
+  await chessComFixture(page, { inset: 40 });
+  await injectOverlay(page);
+  await page.locator('#pawnforge-approximate').check();
+  await expect(page.locator('#pawnforge-hud-candidates button').first()).toBeVisible();
+  // h7 is the rightmost column, second row from the top, on a 60px grid that starts 40px in.
+  const target = await page.locator('[data-pawnforge-pointer="target"]').boundingBox();
+  expect(target).toEqual({ x: 40 + 7 * 60 + 2, y: 40 + 2 * 60 + 2, width: 56, height: 56 });
+  // The origin pulses, so compare its centre.
+  const origin = await page.locator('[data-pawnforge-pointer="origin"]').boundingBox();
+  expect(origin.x + origin.width / 2).toBeCloseTo(40 + 7 * 60 + 30, 0);
+  expect(origin.y + origin.height / 2).toBeCloseTo(40 + 60 + 30, 0);
+  const arrow = await page.locator('[data-pawnforge-pointer="arrow"]').boundingBox();
+  expect(arrow).toEqual({ x: 40, y: 40, width: 480, height: 480 });
 });
 
 // Centre of a square on the 480px chess.com fixture board, seen from White.

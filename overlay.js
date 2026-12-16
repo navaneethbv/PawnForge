@@ -643,34 +643,79 @@
     return typeof value === 'string' ? value.toLowerCase() : '';
   }
 
-  // Where pieces name their own square (chess.com: square-<file><rank>), their rendered position
-  // shows which way the board faces, whatever markup the site uses to flip it.
-  function orientationFromPieceGeometry(board) {
-    const rect = board?.getBoundingClientRect?.();
-    if (!rect || rect.width < 8 || rect.height < 8) return null;
-    const size = rect.width / 8;
-    let white = 0;
-    let black = 0;
-    for (const element of board.querySelectorAll('[class*="square-"]')) {
+  function median(values) {
+    const sorted = values.toSorted((a, b) => a - b);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  }
+
+  // The board element's box minus its border and padding: some themes draw the squares inset.
+  function contentRect(element) {
+    const rect = element.getBoundingClientRect();
+    const computed = window.getComputedStyle?.(element);
+    if (!computed || !element.offsetWidth || !element.offsetHeight) return rect;
+    const scaleX = rect.width / element.offsetWidth;
+    const scaleY = rect.height / element.offsetHeight;
+    const px = (name) => Number.parseFloat(computed[name]) || 0;
+    const left = rect.left + (px('borderLeftWidth') + px('paddingLeft')) * scaleX;
+    const right = rect.right - (px('borderRightWidth') + px('paddingRight')) * scaleX;
+    const top = rect.top + (px('borderTopWidth') + px('paddingTop')) * scaleY;
+    const bottom = rect.bottom - (px('borderBottomWidth') + px('paddingBottom')) * scaleY;
+    if (right - left < 8 || bottom - top < 8) return rect;
+    return { left, top, right, bottom, width: right - left, height: bottom - top, x: left, y: top };
+  }
+
+  // Where pieces name their own square (chess.com: square-<file><rank>), their rendered positions
+  // give the real grid and which way it faces, whatever box the site wraps around the squares
+  // (a board element larger than its squares put every highlight off its square).
+  function gridFromPieces(board, outer) {
+    const items = [];
+    for (const element of board.querySelectorAll('[class*="square-"], [data-square]')) {
+      if (element.closest?.('#pawnforge-hud')) continue;
       const square = explicitSquare(element);
       if (!square) continue;
-      const pieceRect = element.getBoundingClientRect();
-      if (pieceRect.width < size * 0.5 || pieceRect.width > size * 1.5 || pieceRect.height < size * 0.5 || pieceRect.height > size * 1.5) continue;
-      const x = Math.floor((pieceRect.left + pieceRect.width / 2 - rect.left) / size);
-      const y = Math.floor((pieceRect.top + pieceRect.height / 2 - rect.top) / (rect.height / 8));
-      const fileIndex = square.charCodeAt(0) - 97;
-      const rank = Number(square[1]);
-      if (x === fileIndex && y === 8 - rank) white += 1;
-      else if (x === 7 - fileIndex && y === rank - 1) black += 1;
-      if (white + black >= 6) break;
+      const rect = element.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4 || rect.width > outer.width / 4 || rect.height > outer.height / 4) continue;
+      items.push({ square, rect });
     }
-    if (white === black) return null;
-    return black > white ? 'black' : 'white';
+    if (items.length < 2) return null;
+    const width = median(items.map((item) => item.rect.width));
+    const height = median(items.map((item) => item.rect.height));
+    const fits = ['white', 'black'].map((orientation) => {
+      const origins = items.map(({ square, rect }) => {
+        const fileIndex = square.charCodeAt(0) - 97;
+        const rank = Number(square[1]);
+        const xIndex = orientation === 'black' ? 7 - fileIndex : fileIndex;
+        const yIndex = orientation === 'black' ? rank - 1 : 8 - rank;
+        return { x: rect.left - xIndex * width, y: rect.top - yIndex * height };
+      });
+      const left = median(origins.map((origin) => origin.x));
+      const top = median(origins.map((origin) => origin.y));
+      const inliers = origins.filter((origin) => Math.abs(origin.x - left) < width * 0.25 && Math.abs(origin.y - top) < height * 0.25).length;
+      return { orientation, left, top, inliers };
+    });
+    const [best, other] = fits.toSorted((a, b) => b.inliers - a.inliers);
+    if (best.inliers < 2 || best.inliers === other.inliers || best.inliers < items.length / 2) return null;
+    const rect = { left: best.left, top: best.top, width: width * 8, height: height * 8, x: best.left, y: best.top, right: best.left + width * 8, bottom: best.top + height * 8 };
+    // The grid must lie on the board element; anything else means the pieces are not its squares.
+    const tolerance = Math.max(width, height) * 0.5;
+    if (rect.left < outer.left - tolerance || rect.top < outer.top - tolerance || rect.right > outer.right + tolerance || rect.bottom > outer.bottom + tolerance) return null;
+    return { rect, orientation: best.orientation };
+  }
+
+  // The squares' rectangle on screen and the side the board is seen from.
+  function boardGeometry(element) {
+    const outer = element.getBoundingClientRect();
+    const grid = gridFromPieces(element, outer);
+    if (grid) return grid;
+    return { rect: contentRect(element), orientation: boardOrientation(element) };
+  }
+
+  function boardModelFor(element) {
+    return { element, ...boardGeometry(element) };
   }
 
   function boardOrientation(board) {
-    const fromGeometry = orientationFromPieceGeometry(board);
-    if (fromGeometry) return fromGeometry;
     const flipped = board?.closest('.ct-board-squares')?.closest('chess-board')?.getAttribute('flipped');
     if (flipped && flipped !== 'false') return 'black';
     const elements = [board, board?.parentElement, board?.parentElement?.parentElement];
@@ -695,7 +740,7 @@
       if (isSquareBoard(rect)) {
         const pieceCount = cachedBoardElement.querySelectorAll(PIECE_SELECTOR).length;
         if (pieceCount > 0 || cachedBoardElement.matches('wc-chess-board, chess-board, cg-board, .cg-board, .ct-board-squares')) {
-          return { element: cachedBoardElement, rect, area: rect.width * rect.height, pieceCount, orientation: boardOrientation(cachedBoardElement) };
+          return { ...boardModelFor(cachedBoardElement), area: rect.width * rect.height, pieceCount };
         }
       }
       cachedBoardElement = null;
@@ -742,7 +787,7 @@
     const selected = (withPieces.length ? withPieces : innermost)
       .toSorted((a, b) => b.area - a.area || b.pieceCount - a.pieceCount)[0];
     cachedBoardElement = selected?.element ?? null;
-    return selected ? { ...selected, orientation: boardOrientation(selected.element) } : null;
+    return selected ? { ...selected, ...boardGeometry(selected.element) } : null;
   }
 
   function pieceToken(element) {
@@ -1099,7 +1144,7 @@
     if (!element.isConnected) { clearPieceScores(); return; }
     const board = cachedBoard && cachedBoard.element === element
       ? cachedBoard
-      : { element, rect: element.getBoundingClientRect(), orientation: boardOrientation(element) };
+      : boardModelFor(element);
     for (const marker of pieceMarkers) {
       const rect = squareRect(board, marker.dataset.square);
       if (rect) placeOnSquare(marker, rect);
@@ -1184,7 +1229,7 @@
     const element = currentSnapshot?.board?.element;
     const hasPointers = pointerMove || verdictMarker;
     const board = hasPointers && element?.isConnected
-      ? { element, rect: element.getBoundingClientRect(), orientation: boardOrientation(element) }
+      ? boardModelFor(element)
       : null;
     updatePieceMarkerPositions(board);
     if (!hasPointers) return;
@@ -1901,9 +1946,9 @@
     const known = currentSnapshot?.board?.element;
     const element = known?.isConnected ? known : findBoardModel()?.element;
     if (!element) return null;
-    const rect = element.getBoundingClientRect();
+    const { rect, orientation } = boardGeometry(element);
     const inside = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
-    return inside ? squareFromPoint(rect, x, y, boardOrientation(element)) : null;
+    return inside ? squareFromPoint(rect, x, y, orientation) : null;
   }
 
   // Watches for a piece being picked up or clicked on the analysed board (click-to-move and drag

@@ -1013,3 +1013,55 @@ test('supports keyboard shortcuts for candidates, minimize, copy, and coach togg
   await page.keyboard.press('Alt+p');
   await expect(page.locator('#pawnforge-coach-switch')).not.toBeChecked();
 });
+
+test('atomic page moves refresh before the DOM settle delay and timed searches run again on revisit', async ({ page }) => {
+  await chessComFixture(page);
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+  await page.evaluate(fen => {
+    window.__PAWNFORGE_FEN__ = fen;
+    window.positions = [];
+    window.fetch = async (_, options) => {
+      window.positions.push(JSON.parse(options.body).fen);
+      const uci = window.__PAWNFORGE_FEN__.includes(' b ') ? 'h7h6' : 'h4h5';
+      return Response.json({ topMoves: [{ uci, evalCp: 10, pv: uci }] });
+    };
+  }, blackToMove);
+  await injectOverlay(page);
+  await page.locator('#pawnforge-movetime').selectOption({ index: 1 });
+  const next = blackToMove.replace('pp1nnppp/2p1p3', 'pp1nnpp1/2p1p2p').replace(' b ', ' w ');
+  for (const fen of [next, blackToMove]) {
+    await page.evaluate(value => {
+      window.__PAWNFORGE_FEN__ = value;
+      document.querySelector('.board').classList.toggle('changed');
+    }, fen);
+    await page.clock.runFor(16);
+    expect(await page.evaluate(() => window.positions.at(-1))).toBe(fen);
+  }
+});
+
+test('undo during cancellation retries the original position', async ({ page }) => {
+  await chessComFixture(page);
+  await page.evaluate(fen => {
+    window.__PAWNFORGE_FEN__ = fen;
+    window.positions = [];
+    window.fetch = async (_, options) => {
+      window.positions.push(JSON.parse(options.body).fen);
+      if (window.positions.length === 1) {
+        await new Promise((_, reject) => options.signal.addEventListener('abort', () => {
+          window.__PAWNFORGE_FEN__ = fen;
+          reject(options.signal.reason);
+        }));
+      }
+      return Response.json({ topMoves: [{ uci: 'h7h6', evalCp: 10, pv: 'h7h6' }] });
+    };
+  }, blackToMove);
+  await injectOverlay(page);
+  await expect.poll(() => page.evaluate(() => window.positions)).toEqual([blackToMove]);
+  await page.evaluate(() => {
+    window.__PAWNFORGE_FEN__ = window.__PAWNFORGE_FEN__.replace(' b ', ' w ');
+    document.querySelector('.board').classList.add('changed');
+  });
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('H7');
+  expect(await page.evaluate(() => window.positions)).toEqual([blackToMove, blackToMove]);
+});

@@ -112,7 +112,7 @@
   let pieceCacheContext = '';
   const pieceMoveCache = new Map();
 
-  // A board MutationObserver triggers analysis ~35ms after DOM updates settle; the interval is a
+  // Page FENs can refresh immediately. DOM pieces need time to settle. Polling is a
   // lightweight fallback for non-DOM FEN changes and extension-context health checks.
   const POLL_INTERVAL_MS = 250;
   const BOARD_SETTLE_MS = 35;
@@ -1090,7 +1090,7 @@
       window.clearTimeout(boardSettleTimer);
       boardSettleTimer = window.setTimeout(() => {
         if (active) void analyzePosition(false);
-      }, BOARD_SETTLE_MS);
+      }, currentSnapshot?.source === 'page FEN' ? 0 : BOARD_SETTLE_MS);
     });
     boardObserver.observe(element, {
       childList: true,
@@ -1929,7 +1929,7 @@
         pieceStatusEl.textContent = `${pieceStatusEl.textContent} (depth ${completedDepth}/${targetDepth}…)`;
       });
       if (!moves || !active || requestId !== pieceRequest) return;
-      pieceMoveCache.set(square, moves);
+      if (!movetime) pieceMoveCache.set(square, moves);
       pieceScores.moves = moves;
       renderPieceScores();
     } catch (error) {
@@ -2014,7 +2014,8 @@
   }
 
   function cacheKeyFor(fen, play) {
-    return play
+    // A time cap can interrupt refinement at any depth. Retry on revisits.
+    return play || movetime > 0
       ? null
       : JSON.stringify([fen, endpoint, depth, effectiveMultiPv(), movetime]);
   }
@@ -2072,6 +2073,12 @@
     if (!force && snapshot?.fen === lastPositionKey) return;
     analysisRequest += 1;
     analysisController?.abort();
+    // A quick undo must not mistake an aborted search for a completed result.
+    lastPositionKey = '';
+    currentSnapshot = snapshot;
+    clearAnalysisUi({ keepEvalBar: true });
+    setMessage('Refreshing position...');
+    setHint('');
     // Keep explicit actions while a changed board or settings cancel the old search.
     if (!pendingAnalysis?.force) pendingAnalysis = { force, optIn };
   }

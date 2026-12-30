@@ -1,6 +1,12 @@
 import { spawn } from 'node:child_process';
 
 export class EngineWorker {
+  pending = 0;
+  session = null;
+  resetActiveDeadline = null;
+  // True when the current job's search was stopped just before its deadline, so its result is incomplete.
+  stoppedEarly = false;
+
   // `setupCommands` (for example `setoption name Hash value 64`) are sent after `uci` on every (re)start.
   constructor(binary, { timeoutMs = 15000, maxPending = 8, setupCommands = [], wrapUpMs = Math.min(1500, timeoutMs / 4) } = {}) {
     this.binary = binary;
@@ -9,12 +15,7 @@ export class EngineWorker {
     this.maxPending = maxPending;
     // This long before a job's deadline its search is asked to stop and report what it has.
     this.wrapUpMs = wrapUpMs;
-    // True when the current job's search was stopped that way, so its result is incomplete.
-    this.stoppedEarly = false;
-    this.pending = 0;
     this.queue = Promise.resolve();
-    this.session = null;
-    this.resetActiveDeadline = null;
   }
 
   // Refreshes the running job's deadline (e.g. when a user request adopts an in-flight ponder).

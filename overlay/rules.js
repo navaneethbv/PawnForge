@@ -62,13 +62,22 @@
     return Math.max(-LOSS_CLAMP_CP, Math.min(LOSS_CLAMP_CP, cp));
   }
 
+  // Squares as numbers: files count from 0 (a) to 7 (h).
+  function fileIndexOf(square) {
+    return square.codePointAt(0) - 97;
+  }
+
+  function squareName(fileIndex, rank) {
+    return `${String.fromCodePoint(97 + fileIndex)}${rank}`;
+  }
+
   function placementSquares(placement) {
     const squares = new Map();
     placement.split('/').forEach((row, rowIndex) => {
       let file = 0;
       for (const token of row) {
         if (/\d/.test(token)) file += Number(token);
-        else squares.set(`${String.fromCharCode(97 + file++)}${8 - rowIndex}`, token);
+        else squares.set(squareName(file++, 8 - rowIndex), token);
       }
     });
     return squares;
@@ -79,6 +88,41 @@
     return piece === piece.toUpperCase() ? 'w' : 'b';
   }
 
+  // Which squares the mover's pieces left and reached between two positions, and how many opposing
+  // pieces vanished from squares nobody reached (en passant). Null when an opposing piece appeared.
+  function boardChanges(before, after, mover) {
+    const vacated = [];
+    const arrived = [];
+    let capturedElsewhere = 0;
+    for (const square of new Set([...before.keys(), ...after.keys()])) {
+      const was = before.get(square);
+      const now = after.get(square);
+      if (was === now) continue;
+      const moverArrived = pieceColor(now) === mover;
+      if (now && !moverArrived) return null;
+      if (moverArrived) arrived.push(square);
+      if (pieceColor(was) === mover) vacated.push(square);
+      else if (!moverArrived) capturedElsewhere += 1;
+    }
+    return { vacated, arrived, capturedElsewhere };
+  }
+
+  // One piece went from `from` to `to`: a normal move, an en passant capture, or a promotion.
+  function singlePieceMove(from, to, moved, landed, capturedElsewhere) {
+    const isPawn = moved.toLowerCase() === 'p';
+    if (moved === landed) return capturedElsewhere && !isPawn ? null : `${from}${to}`;
+    const promotes = isPawn && /[18]$/.test(to) && !capturedElsewhere;
+    return promotes ? `${from}${to}${landed.toLowerCase()}` : null;
+  }
+
+  // Two pieces moved at once: castling, written as the king's move.
+  function castlingMove(vacated, arrived, before, after) {
+    const holds = (squares, piece) => (square) => squares.get(square)?.toLowerCase() === piece;
+    const kingFrom = vacated.find(holds(before, 'k'));
+    const kingTo = arrived.find(holds(after, 'k'));
+    return kingFrom && kingTo && vacated.some(holds(before, 'r')) ? `${kingFrom}${kingTo}` : null;
+  }
+
   // Returns the UCI move that turns `beforeFen` into `afterFen`, or null when the two positions
   // are not exactly one move apart (history navigation, a skipped ply, or a misread board).
   function inferPlayedMove(beforeFen, afterFen) {
@@ -87,36 +131,14 @@
     if (nextSide !== opposite(mover)) return null;
     const before = placementSquares(beforePlacement);
     const after = placementSquares(afterPlacement);
-    const vacated = [];
-    const arrived = [];
-    let capturedElsewhere = 0;
-    for (let rank = 1; rank <= 8; rank += 1) {
-      for (let file = 0; file < 8; file += 1) {
-        const square = `${String.fromCharCode(97 + file)}${rank}`;
-        const was = before.get(square);
-        const now = after.get(square);
-        if (was === now) continue;
-        if (pieceColor(was) === mover) vacated.push(square);
-        if (pieceColor(now) === mover) arrived.push(square);
-        else if (now) return null;
-        else if (pieceColor(was) !== mover) capturedElsewhere += 1;
-      }
-    }
-    if (capturedElsewhere > 1) return null;
+    const changes = boardChanges(before, after, mover);
+    if (!changes || changes.capturedElsewhere > 1) return null;
+    const { vacated, arrived, capturedElsewhere } = changes;
     if (vacated.length === 1 && arrived.length === 1) {
-      const [from] = vacated;
-      const [to] = arrived;
-      const moved = before.get(from);
-      const landed = after.get(to);
-      if (moved === landed) return capturedElsewhere && moved.toLowerCase() !== 'p' ? null : `${from}${to}`;
-      const promotes = moved.toLowerCase() === 'p' && /[18]$/.test(to) && !capturedElsewhere;
-      return promotes ? `${from}${to}${landed.toLowerCase()}` : null;
+      return singlePieceMove(vacated[0], arrived[0], before.get(vacated[0]), after.get(arrived[0]), capturedElsewhere);
     }
     if (vacated.length === 2 && arrived.length === 2 && !capturedElsewhere) {
-      const kingFrom = vacated.find((square) => before.get(square)?.toLowerCase() === 'k');
-      const kingTo = arrived.find((square) => after.get(square)?.toLowerCase() === 'k');
-      const rookMoved = vacated.some((square) => before.get(square)?.toLowerCase() === 'r');
-      if (kingFrom && kingTo && rookMoved) return `${kingFrom}${kingTo}`;
+      return castlingMove(vacated, arrived, before, after);
     }
     return null;
   }
@@ -146,7 +168,7 @@
   function pieceNameAt(fen, square) {
     const rows = String(fen || '').split(' ')[0].split('/');
     const rank = Number(square?.[1]);
-    const file = square?.charCodeAt(0) - 97;
+    const file = square ? fileIndexOf(square) : -1;
     const row = rows[8 - rank];
     if (!row || !Number.isInteger(file) || file < 0 || file > 7) return 'piece';
     let fileIndex = 0;
@@ -219,6 +241,6 @@
   }
 
   modules.rules = {
-    normaliseFen, opposite, whiteView, formatEvaluation, classifyLoss, clampEval, placementSquares, pieceColor, inferPlayedMove, judgePlayedMove, pieceNameAt, moveLabel, describeGameOver, weakerCandidateIndex, bestMovePerTarget
+    normaliseFen, opposite, whiteView, formatEvaluation, classifyLoss, clampEval, fileIndexOf, squareName, placementSquares, pieceColor, inferPlayedMove, judgePlayedMove, pieceNameAt, moveLabel, describeGameOver, weakerCandidateIndex, bestMovePerTarget
   };
 })();

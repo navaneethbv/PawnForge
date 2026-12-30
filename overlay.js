@@ -31,7 +31,7 @@
     judgePlayedMove, pieceNameAt, moveLabel, describeGameOver, weakerCandidateIndex, bestMovePerTarget
   } = root.__pawnforgeOverlay.rules;
   const { findBoardModel, boardModelFor, boardGeometry, squareFromPoint, readDomPosition, squareRect } = root.__pawnforgeOverlay.board;
-  const { STYLES, PANEL_HTML, SVG_NS, MULTI_ARROW_STYLES, buildArrowShapes, placeOnSquare, pieceMarker } = root.__pawnforgeOverlay.view;
+  const { STYLES, renderPanel, SVG_NS, MULTI_ARROW_STYLES, buildArrowShapes, placeOnSquare, pieceMarker } = root.__pawnforgeOverlay.view;
 
   const DEFAULT_ENDPOINT = 'http://127.0.0.1:4173/api/analyze/position';
   const isExtension = Boolean(root.chrome?.runtime?.id);
@@ -139,7 +139,7 @@
   hud.id = 'pawnforge-hud';
   hud.setAttribute('role', 'region');
   hud.setAttribute('aria-label', 'PawnForge Coach overlay');
-  hud.append(...new DOMParser().parseFromString(PANEL_HTML, 'text/html').body.childNodes);
+  renderPanel(hud);
   document.body.appendChild(hud);
 
   const switchEl = hud.querySelector('#pawnforge-coach-switch');

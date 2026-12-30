@@ -293,7 +293,9 @@
     }
   `;
 
-  const PANEL_HTML = `
+  // Fixed markup only: anything read from the page or the engine is added later as text.
+  function renderPanel(hud) {
+    hud.innerHTML = `
     <div id="pawnforge-hud-header">
       <div id="pawnforge-hud-title"><span id="pawnforge-hud-title-mark" aria-hidden="true">♟</span> <span id="pawnforge-hud-title-text">PawnForge Coach</span></div>
       <div id="pawnforge-mini-summary" aria-live="polite"></div>
@@ -403,6 +405,7 @@
       </details>
     </div>
   `;
+  }
 
   function placeOnSquare(element, rect) {
     element.style.left = `${rect.left + 2}px`;
@@ -468,6 +471,6 @@
   }
 
   modules.view = {
-    STYLES, PANEL_HTML, SVG_NS, MULTI_ARROW_STYLES, buildArrowShapes, placeOnSquare, pieceMarker
+    STYLES, renderPanel, SVG_NS, MULTI_ARROW_STYLES, buildArrowShapes, placeOnSquare, pieceMarker
   };
 })();

@@ -9,6 +9,34 @@
     return Object.assign(new Error(message || 'Engine error.'), { status });
   }
 
+  // The server-sent events of a streamed reply, parsed.
+  function analysisEvents(response) {
+    let buffer = '';
+    return response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        const events = (buffer + chunk).split(/\r?\n\r?\n/);
+        buffer = events.pop();
+        for (const event of events) {
+          const line = event.split('\n').find((entry) => entry.startsWith('data: '));
+          if (line) controller.enqueue(JSON.parse(line.slice(6)));
+        }
+      }
+    }));
+  }
+
+  // Resolves with the final result; `onPartial` receives each completed depth on the way.
+  function readStreamResult(response, onPartial) {
+    const reader = analysisEvents(response).getReader();
+    const next = () => reader.read().then(({ done, value: event }) => {
+      if (done) throw new Error('Analysis stream ended before completion.');
+      if (event.type === 'final') return event.result;
+      if (event.type === 'error') throw engineError(event.error, event.status ?? 500);
+      if (event.type === 'partial') onPartial(event.result, event.depth, event.targetDepth);
+      return next();
+    });
+    return next().finally(() => reader.cancel().catch(() => { }));
+  }
+
   // `runtime` is chrome.runtime inside the extension, or null when the script runs in the page.
   function createEngineClient({ runtime, getEndpoint }) {
     // Persistent streaming port reused across requests in this tab.
@@ -86,34 +114,6 @@
           finish(reject, error);
         }
       });
-    }
-
-    async function* analysisEvents(response) {
-      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = '';
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) return;
-          const events = (buffer + value).split(/\r?\n\r?\n/);
-          buffer = events.pop();
-          for (const event of events) {
-            const line = event.split('\n').find((entry) => entry.startsWith('data: '));
-            if (line) yield JSON.parse(line.slice(6));
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => { });
-      }
-    }
-
-    async function readStreamResult(response, onPartial) {
-      for await (const event of analysisEvents(response)) {
-        if (event.type === 'partial') onPartial(event.result, event.depth, event.targetDepth);
-        if (event.type === 'final') return event.result;
-        if (event.type === 'error') throw engineError(event.error, event.status ?? 500);
-      }
-      throw new Error('Analysis stream ended before completion.');
     }
 
     // Each channel has its own relay slot, so piece move scores never cancel the main analysis.

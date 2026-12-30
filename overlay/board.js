@@ -3,7 +3,7 @@
  */
 (() => {
   const modules = (globalThis.__pawnforgeOverlay ??= {});
-  const { opposite } = modules.rules;
+  const { opposite, fileIndexOf, squareName } = modules.rules;
 
   // A site can add a bigger board after the first one was found, so the page is searched again
   // this often even while the known board is still usable.
@@ -62,7 +62,7 @@
     const height = median(items.map((item) => item.rect.height));
     const fits = ['white', 'black'].map((orientation) => {
       const origins = items.map(({ square, rect }) => {
-        const fileIndex = square.charCodeAt(0) - 97;
+        const fileIndex = fileIndexOf(square);
         const rank = Number(square[1]);
         const xIndex = orientation === 'black' ? 7 - fileIndex : fileIndex;
         const yIndex = orientation === 'black' ? rank - 1 : 8 - rank;
@@ -179,15 +179,14 @@
       classText(element)
     ].filter(Boolean).join(' ').toLowerCase()
       .replace(/\bct-piece-(white|black)(?=pawn|knight|bishop|rook|queen|king)/, '$1 ');
-    const compact = text.match(/(?:^|\s)([wb])([pnbrqk])(?:\s|$)/);
+    const compact = /(?:^|\s)([wb])([pnbrqk])(?:\s|$)/.exec(text);
     if (compact) return compact[1] === 'w' ? compact[2].toUpperCase() : compact[2];
-    const type = text.match(/\b(pawn|knight|bishop|rook|queen|king)\b/);
+    const type = /\b(pawn|knight|bishop|rook|queen|king)\b/.exec(text);
     if (!type) return null;
     const pieceByName = { pawn: 'P', knight: 'N', bishop: 'B', rook: 'R', queen: 'Q', king: 'K' };
     const symbol = pieceByName[type[1]];
-    const isBlack = /\bblack\b|\bdark\b/.test(text);
-    const isWhite = /\bwhite\b|\blight\b/.test(text);
-    return isBlack ? symbol.toLowerCase() : isWhite ? symbol : null;
+    if (/\bblack\b|\bdark\b/.test(text)) return symbol.toLowerCase();
+    return /\bwhite\b|\blight\b/.test(text) ? symbol : null;
   }
 
   function squareFromPoint(rect, x, y, orientation) {
@@ -195,31 +194,45 @@
     const yIndex = Math.max(0, Math.min(7, Math.floor(((y - rect.top) / rect.height) * 8)));
     const fileIndex = orientation === 'black' ? 7 - xIndex : xIndex;
     const rank = orientation === 'black' ? yIndex + 1 : 8 - yIndex;
-    return `${String.fromCharCode(97 + fileIndex)}${rank}`;
+    return squareName(fileIndex, rank);
   }
 
   function explicitSquare(element) {
     const dataSquare = element.getAttribute?.('data-square') || element.getAttribute?.('data-position');
     if (/^[a-h][1-8]$/.test(dataSquare || '')) return dataSquare.toLowerCase();
-    const match = classText(element).match(/(?:^|\s)square-([1-8])([1-8])(?:\s|$)/);
+    const match = /(?:^|\s)square-([1-8])([1-8])(?:\s|$)/.exec(classText(element));
     if (!match) return null;
-    return `${String.fromCharCode(96 + Number(match[1]))}${match[2]}`;
+    return squareName(Number(match[1]) - 1, match[2]);
+  }
+
+  // A bare "white" in an aria-label may name the player, so there it must come with "turn" or "move".
+  function sideFromAttribute(attribute, value) {
+    if (value === 'w' || value === 'b') return value;
+    if (attribute !== 'aria-label' && value === 'white') return 'w';
+    if (attribute !== 'aria-label' && value === 'black') return 'b';
+    if (!/turn|move|side/.test(value)) return null;
+    if (/\bwhite\b/.test(value)) return 'w';
+    return /\bblack\b/.test(value) ? 'b' : null;
+  }
+
+  function sideFromClasses(classes) {
+    if (/turn[-_ ]?white|white[-_ ]?to[-_ ]?move|white[-_ ]?turn/.test(classes)) return 'w';
+    return /turn[-_ ]?black|black[-_ ]?to[-_ ]?move|black[-_ ]?turn/.test(classes) ? 'b' : null;
+  }
+
+  function sideFromElement(element) {
+    for (const attribute of ['data-turn', 'data-side-to-move', 'aria-label']) {
+      const side = sideFromAttribute(attribute, (element.getAttribute(attribute) || '').toLowerCase());
+      if (side) return side;
+    }
+    return sideFromClasses(classText(element));
   }
 
   function sideFromDom(board) {
     const elements = [board?.element, board?.element?.parentElement, board?.element?.parentElement?.parentElement];
     for (const element of elements) {
-      if (!element) continue;
-      for (const attribute of ['data-turn', 'data-side-to-move', 'aria-label']) {
-        const value = (element.getAttribute(attribute) || '').toLowerCase();
-        if (attribute !== 'aria-label' && /^(white|w)$/.test(value)) return 'w';
-        if (attribute !== 'aria-label' && /^(black|b)$/.test(value)) return 'b';
-        if (/\bwhite\b|^w$/.test(value) && /turn|move|side|^w$/.test(value)) return 'w';
-        if (/\bblack\b|^b$/.test(value) && /turn|move|side|^b$/.test(value)) return 'b';
-      }
-      const classes = classText(element);
-      if (/turn[-_ ]?white|white[-_ ]?to[-_ ]?move|white[-_ ]?turn/.test(classes)) return 'w';
-      if (/turn[-_ ]?black|black[-_ ]?to[-_ ]?move|black[-_ ]?turn/.test(classes)) return 'b';
+      const side = element ? sideFromElement(element) : null;
+      if (side) return side;
     }
     return null;
   }
@@ -227,7 +240,7 @@
   // The one or two plies of a numbered move-list row such as "7. h4 h6", or null for other text.
   function moveRowPlies(value) {
     const text = String(value || '').replace(/\s+/g, ' ').trim();
-    const number = text.match(/^\d+\./);
+    const number = /^\d+\./.exec(text);
     if (!number) return null;
     const plies = text.slice(number[0].length).split(' ').filter(Boolean);
     return plies.length === 1 || plies.length === 2 ? plies : null;
@@ -297,68 +310,67 @@
     return restingSquares.get(element) ?? null;
   }
 
+  function isVisiblePiece(element) {
+    const { display, visibility, opacity } = window.getComputedStyle(element);
+    return display !== 'none' && visibility !== 'hidden' && Number(opacity || 1) > 0.05;
+  }
+
+  function overlaps(rect, area) {
+    return rect.width > 2 && rect.height > 2 && rect.right > area.left && rect.left < area.right && rect.bottom > area.top && rect.top < area.bottom;
+  }
+
+  // One piece element as { piece, square } when it names its square, or { piece, rect, element } when
+  // only its position on screen tells. Null when it is not a visible piece on the board.
+  function readPiece(element, board) {
+    const piece = pieceToken(element);
+    if (!piece || !isVisiblePiece(element)) return null;
+    const square = explicitSquare(element)
+      ?? (element.classList.contains('dragging') ? draggedPieceSquare(element, board) : null);
+    if (square) return { piece, square };
+    const rect = element.getBoundingClientRect();
+    return overlaps(rect, board.rect) ? { piece, rect, element } : null;
+  }
+
+  // Every piece on the board by square, or null when there are too few to be a position.
+  function readPieces(board) {
+    // One query per kind of markup, in order: when two pieces share a square, the later kind wins.
+    const elements = new Set(PIECE_SELECTOR.split(', ').flatMap((selector) => [...board.element.querySelectorAll(selector)]));
+    const pieces = [...elements].map((element) => readPiece(element, board)).filter(Boolean);
+    if (pieces.length < 2) return null;
+    const explicitPieces = pieces.filter((item) => item.square);
+    const squares = new Map();
+    for (const { piece, square: named, rect, element } of explicitPieces.length >= 2 ? explicitPieces : pieces) {
+      const square = named ?? squareFromPoint(board.rect, rect.left + rect.width / 2, rect.top + rect.height / 2, board.orientation);
+      squares.set(square, piece);
+      if (element) restingSquares.set(element, square);
+    }
+    return squares;
+  }
+
+  // The FEN piece placement field for pieces by square.
+  function placementOf(squares) {
+    const files = [0, 1, 2, 3, 4, 5, 6, 7];
+    return [8, 7, 6, 5, 4, 3, 2, 1].map((rank) => files
+      .map((file) => squares.get(squareName(file, rank)) ?? '1').join('')
+      .replace(/1+/g, (empty) => String(empty.length))).join('/');
+  }
+
+  // Animations and duplicate elements can briefly show a set of pieces no game can have.
+  function isPlausiblePosition(squares) {
+    const pieces = [...squares.values()];
+    const count = (wanted) => pieces.filter((piece) => piece === wanted).length;
+    return pieces.length <= 32 && count('K') === 1 && count('k') === 1 && count('P') <= 8 && count('p') <= 8;
+  }
+
   // `manualSideFor(placement)` returns the side the user chose for this position, if any.
   function readDomPosition(manualSideFor) {
     const board = findBoardModel();
-    if (!board) return null;
-    const pieces = [];
-    const seen = new Set();
-    for (const selector of PIECE_SELECTOR.split(', ')) {
-      for (const element of board.element.querySelectorAll(selector)) {
-        if (seen.has(element)) continue;
-        seen.add(element);
-        const piece = pieceToken(element);
-        if (!piece) continue;
-        const computed = window.getComputedStyle(element);
-        const isVisible = computed.display !== 'none' && computed.visibility !== 'hidden' && Number(computed.opacity || 1) > 0.05;
-        if (!isVisible) continue;
-        const square = explicitSquare(element)
-          ?? (element.classList.contains('dragging') ? draggedPieceSquare(element, board) : null);
-        if (square) {
-          pieces.push({ piece, rect: null, square });
-          continue;
-        }
-        const rect = element.getBoundingClientRect();
-        if (rect.width > 2 && rect.height > 2 && rect.right > board.rect.left && rect.left < board.rect.right && rect.bottom > board.rect.top && rect.top < board.rect.bottom) {
-          pieces.push({ piece, rect, square: null, element });
-        }
-      }
-    }
-    if (pieces.length < 2) return null;
-    const explicitPieces = pieces.filter((item) => item.square);
-    const sourcePieces = explicitPieces.length >= 2 ? explicitPieces : pieces;
-    const squares = new Map();
-    for (const item of sourcePieces) {
-      const square = item.square || squareFromPoint(board.rect, item.rect.left + item.rect.width / 2, item.rect.top + item.rect.height / 2, board.orientation);
-      squares.set(square, item.piece);
-      if (item.element) restingSquares.set(item.element, square);
-    }
-    const rows = [];
-    for (let rank = 8; rank >= 1; rank -= 1) {
-      let empty = 0;
-      let row = '';
-      for (let file = 0; file < 8; file += 1) {
-        const piece = squares.get(`${String.fromCharCode(97 + file)}${rank}`);
-        if (!piece) empty += 1;
-        else {
-          if (empty) row += empty;
-          empty = 0;
-          row += piece;
-        }
-      }
-      if (empty) row += empty;
-      rows.push(row);
-    }
-    const pieceValues = [...squares.values()];
-    const whiteKingCount = pieceValues.filter((piece) => piece === 'K').length;
-    const blackKingCount = pieceValues.filter((piece) => piece === 'k').length;
-    const whitePawnCount = pieceValues.filter((piece) => piece === 'P').length;
-    const blackPawnCount = pieceValues.filter((piece) => piece === 'p').length;
-    if (pieceValues.length > 32 || whiteKingCount !== 1 || blackKingCount !== 1 || whitePawnCount > 8 || blackPawnCount > 8) {
-      return { board, unstable: true };
-    }
+    const squares = board && readPieces(board);
+    if (!squares) return null;
+    if (!isPlausiblePosition(squares)) return { board, unstable: true };
+    const placement = placementOf(squares);
     const detectors = [
-      [() => manualSideFor(rows.join('/')), 'chosen manually'],
+      [() => manualSideFor(placement), 'chosen manually'],
       [() => sideFromDom(board), 'board attributes'],
       [() => sideFromChessTempo(board), 'turn marker'],
       [sideFromSelectedPly, 'move list'],
@@ -368,7 +380,7 @@
     ];
     for (const [detect, sideSource] of detectors) {
       const side = detect();
-      if (side) return { fen: `${rows.join('/')} ${side} - - 0 1`, board, source: 'approximate visible board', approximate: true, sideSource };
+      if (side) return { fen: `${placement} ${side} - - 0 1`, board, source: 'approximate visible board', approximate: true, sideSource };
     }
     return { board, sideUnknown: true };
   }
@@ -391,7 +403,7 @@
 
   function squareRect(board, square) {
     if (!board || !/^[a-h][1-8]$/.test(square)) return null;
-    const fileIndex = square.charCodeAt(0) - 97;
+    const fileIndex = fileIndexOf(square);
     const rank = Number(square[1]);
     const xIndex = board.orientation === 'black' ? 7 - fileIndex : fileIndex;
     const yIndex = board.orientation === 'black' ? rank - 1 : 8 - rank;

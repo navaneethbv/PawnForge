@@ -224,8 +224,13 @@
     return null;
   }
 
-  function moveRowText(value) {
-    return String(value || '').replace(/\s+/g, ' ').trim();
+  // The one or two plies of a numbered move-list row such as "7. h4 h6", or null for other text.
+  function moveRowPlies(value) {
+    const text = String(value || '').replace(/\s+/g, ' ').trim();
+    const number = text.match(/^\d+\./);
+    if (!number) return null;
+    const plies = text.slice(number[0].length).split(' ').filter(Boolean);
+    return plies.length === 1 || plies.length === 2 ? plies : null;
   }
 
   // The highlighted ply in a site's move list is the move that produced the shown position.
@@ -271,15 +276,12 @@
     const scope = containers.length ? containers.flatMap((container) => [...container.querySelectorAll('*')]) : [...document.querySelectorAll('body *')];
     const rows = [];
     for (const element of scope) {
-      const text = moveRowText(element.textContent);
-      if (!/^\d+\.\s*\S+(?:\s+\S+)?$/.test(text)) continue;
-      rows.push(text);
+      const row = moveRowPlies(element.textContent);
+      if (row) rows.push(row);
     }
     const lastRow = rows.at(-1);
     if (!lastRow) return null;
-    const match = lastRow.match(/^\d+\.\s*\S+(?:\s+(\S+))?$/);
-    if (!match) return null;
-    return match[1] ? 'w' : 'b';
+    return lastRow.length === 2 ? 'w' : 'b';
   }
 
   // A dragged piece still stands on the square it was lifted from: the move is not played yet.

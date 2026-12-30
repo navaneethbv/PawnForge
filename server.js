@@ -5,10 +5,10 @@ import {
   ENGINE_ELO_MAX, ENGINE_ELO_MIN, HttpError, START_FEN, chooseLosingMove, clampEval, classify,
   detectOpening, gameAccuracy, mapWithConcurrency, moveAccuracy, parsePgnMoves, parseScore, requireInteger, validateFen
 } from './chess-analysis.js';
+import manifest from './manifest.json' with { type: 'json' };
 import http from 'node:http';
 import os from 'node:os';
 import { createReadStream, existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -893,20 +893,20 @@ const publicFiles = new Map([
   ['/vendor/chessboard-1.0.0.min.css', join(ROOT, 'vendor', 'chessboard-1.0.0.min.css')]
 ]);
 
-// The overlay is several ordered scripts, listed only in the extension manifest. The app page and
-// bookmarklets load them as one file.
-async function serveOverlay(res) {
-  try {
-    const { content_scripts: scripts } = JSON.parse(await readFile(join(ROOT, 'manifest.json'), 'utf8'));
-    const parts = await Promise.all(scripts.flatMap(({ js }) => js).map((file) => readFile(join(ROOT, file), 'utf8')));
-    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME.get('.js'), 'Cache-Control': 'no-cache' });
-    res.end(parts.join('\n'));
-  } catch (error) {
-    console.error('Error serving the overlay: %s', error.message);
-    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Overlay unavailable');
+// The overlay is several ordered scripts, listed only in the extension manifest. /overlay.js loads
+// them into a page in that order, from the server it came from.
+const overlayFiles = manifest.content_scripts.flatMap(({ js }) => js);
+for (const file of overlayFiles) publicFiles.set(`/extension/${file}`, join(ROOT, file));
+const OVERLAY_LOADER = `(() => {
+  const base = document.currentScript?.src || location.href;
+  for (const file of ${JSON.stringify(overlayFiles)}) {
+    const script = document.createElement('script');
+    script.src = new URL('/extension/' + file, base).href;
+    script.async = false;
+    document.head.append(script);
   }
-}
+})();
+`;
 
 // ── Static File Server ──
 function serveStatic(req, res) {
@@ -929,7 +929,8 @@ function serveStatic(req, res) {
   }
 
   if (decoded === '/overlay.js') {
-    void serveOverlay(res);
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME.get('.js'), 'Cache-Control': 'no-cache' });
+    res.end(OVERLAY_LOADER);
     return;
   }
 

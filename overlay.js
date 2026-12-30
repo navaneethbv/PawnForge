@@ -2,7 +2,7 @@
  * PawnForge Coach Overlay.
  *
  * Runs after the scripts in overlay/ (manifest.json lists them in order) as a Chrome
- * content script; the local server also joins them into one /overlay.js. It prefers a
+ * content script; the local server's /overlay.js loads the same list. It prefers a
  * full FEN exposed by the page, then falls back to reading visible chess pieces from a
  * standard DOM board.
  */
@@ -139,7 +139,7 @@
   hud.id = 'pawnforge-hud';
   hud.setAttribute('role', 'region');
   hud.setAttribute('aria-label', 'PawnForge Coach overlay');
-  hud.innerHTML = PANEL_HTML;
+  hud.append(...new DOMParser().parseFromString(PANEL_HTML, 'text/html').body.childNodes);
   document.body.appendChild(hud);
 
   const switchEl = hud.querySelector('#pawnforge-coach-switch');
@@ -1169,7 +1169,7 @@
   async function loadSettings() {
     if (!extensionStorage) return;
     try {
-      const stored = await extensionStorage.get(Object.keys(settingValues));
+      const stored = await extensionStorage.get([...settingValues.keys()]);
       // A stored value applies only when it is valid and the user has not changed that setting meanwhile.
       const apply = (key, isValid, set) => {
         if (!editedSettings.has(key) && isValid(stored[key])) set(stored[key]);
@@ -1209,29 +1209,29 @@
     }
   }
 
-  const settingValues = {
-    endpoint: () => endpoint,
-    approximate: () => approximateEl.checked,
-    weaker: () => weakerEl.checked,
-    depth: () => depth,
-    multiPv: () => multiPv,
-    movetime: () => movetime,
-    multiArrows: () => multiArrows,
-    onlyMyTurn: () => onlyMyTurn,
-    minimized: () => minimized,
-    settingsOpen: () => settingsEl.open,
-    botMode: () => botMode,
-    pieceScores: () => pieceScoresEnabled,
-    pieceScoreFormat: () => pieceScoreFormat,
-    hudPosition: () => hudPosition
-  };
+  const settingValues = new Map([
+    ['endpoint', () => endpoint],
+    ['approximate', () => approximateEl.checked],
+    ['weaker', () => weakerEl.checked],
+    ['depth', () => depth],
+    ['multiPv', () => multiPv],
+    ['movetime', () => movetime],
+    ['multiArrows', () => multiArrows],
+    ['onlyMyTurn', () => onlyMyTurn],
+    ['minimized', () => minimized],
+    ['settingsOpen', () => settingsEl.open],
+    ['botMode', () => botMode],
+    ['pieceScores', () => pieceScoresEnabled],
+    ['pieceScoreFormat', () => pieceScoreFormat],
+    ['hudPosition', () => hudPosition]
+  ]);
 
   // Stores only the settings the user just changed: other tabs may have changed the rest.
   function saveSettings(...keys) {
     for (const key of keys) editedSettings.add(key);
     if (!extensionStorage || !extensionContextAlive()) return;
     try {
-      extensionStorage.set(Object.fromEntries(keys.map((key) => [key, settingValues[key]()]))).catch(() => { });
+      extensionStorage.set(Object.fromEntries(keys.map((key) => [key, settingValues.get(key)()]))).catch(() => { });
     } catch (_error) {
       // The extension was reloaded; the next poll shuts this orphaned instance down.
     }

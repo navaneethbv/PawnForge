@@ -17,7 +17,12 @@ export default [
     languageOptions: { globals: globals.node },
   },
   {
-    files: ['src/**/*.js', 'overlay.js', 'overlay/**/*.js', 'background.js', 'page-fen-bridge.js', 'tests/browser/**/*.js'],
+    files: ['src/**/*.js', 'overlay.js', 'overlay/**/*.js', 'page-fen-bridge.js', 'tests/browser/**/*.js'],
     languageOptions: { globals: { ...globals.browser, chrome: 'readonly' } },
+  },
+  {
+    // Declares chrome itself, so other linters see it too.
+    files: ['background.js'],
+    languageOptions: { globals: globals.browser },
   },
 ];

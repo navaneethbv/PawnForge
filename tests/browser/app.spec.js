@@ -997,9 +997,9 @@ test('game review Next mistake button jumps directly between turning points', as
   await expect(page.locator('.game-move.active')).toHaveText('g6');
 });
 
-test('the server joins the overlay scripts into one file and adds standard notation', async ({ page, request }) => {
-  await page.setContent('<!doctype html><body></body>');
-  await page.addScriptTag({ content: await (await request.get('/overlay.js')).text() });
+test('the server loads the overlay scripts through one file and adds standard notation', async ({ page, request }) => {
+  await load(page);
+  await page.addScriptTag({ url: '/overlay.js' });
   await expect(page.locator('#pawnforge-hud')).toBeVisible();
   const reply = await request.post('/api/analyze/position', { data: { fen: start, settings: { depth: 6, multiPv: 1 } } });
   const [move] = (await reply.json()).topMoves;

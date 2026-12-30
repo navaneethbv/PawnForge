@@ -6,8 +6,8 @@ import { classify, clampEval } from '../chess-analysis.js';
 
 async function loadRules() {
   const context = vm.createContext({});
-  vm.runInContext(await readFile('overlay/rules.js', 'utf8'), context);
-  return context.__pawnforgeOverlay.rules;
+  const source = await readFile('overlay.js', 'utf8');
+  return vm.runInContext(source.slice(source.indexOf('function createRules()'), source.indexOf('function createBoard(')) + 'createRules()', context);
 }
 
 // Content scripts cannot import modules, so the overlay has its own copy of these limits.
@@ -21,7 +21,7 @@ test('a move the previous search did not list is judged only once its reply is a
   const { judgePlayedMove } = await loadRules();
   const previous = {
     fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
-    topMoves: [{ uci: 'e2e4', evalCp: 30, san: 'e4' }]
+    topMoves: [{ uci: 'e2e4', evalCp: 30 }]
   };
   const snapshot = { fen: 'rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR b KQkq - 0 1' };
   assert.equal(judgePlayedMove(null, snapshot), null);

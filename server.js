@@ -5,7 +5,6 @@ import {
   ENGINE_ELO_MAX, ENGINE_ELO_MIN, HttpError, START_FEN, chooseLosingMove, clampEval, classify,
   detectOpening, gameAccuracy, mapWithConcurrency, moveAccuracy, parsePgnMoves, parseScore, requireInteger, validateFen
 } from './chess-analysis.js';
-import manifest from './manifest.json' with { type: 'json' };
 import http from 'node:http';
 import os from 'node:os';
 import { createReadStream, existsSync } from 'node:fs';
@@ -521,25 +520,6 @@ async function readJsonObject(req, signal) {
   return body;
 }
 
-// Plies of each line that are also sent in standard notation.
-const SAN_LINE_PLIES = 5;
-
-// Adds each line's move (`san`) and its first plies (`sanLine`) in standard notation. Done per
-// response, so cached engine results keep their plain UCI form.
-function withSan(result) {
-  const topMoves = result.topMoves.map((move) => {
-    const line = [];
-    try {
-      const game = new Chess(result.fen);
-      for (const uci of (move.pv || move.uci).split(' ').slice(0, SAN_LINE_PLIES)) {
-        line.push(game.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san);
-      }
-    } catch { /* Keep the plies converted so far; the UCI move is always sent too. */ }
-    return line.length ? { ...move, san: line[0], sanLine: line.join(' ') } : move;
-  });
-  return { ...result, topMoves };
-}
-
 async function analyzePositionRequest(req, res, signal) {
   if (!pool.enabled) return sendJson(res, 503, { error: 'Stockfish unavailable.' });
   const body = await readJsonObject(req, signal);
@@ -562,14 +542,14 @@ async function analyzePositionRequest(req, res, signal) {
   const search = (onDepth) => pool.analyzePosition({ ...options, signal, interactive, onDepth });
   const ponder = (result) => pool.schedulePonder({ ...options, topMoves: result.topMoves });
   if (body.stream === true) {
-    return streamPositionResult(res, depth, search, { format: withSan, afterFinal: body.ponder === false ? null : ponder });
+    return streamPositionResult(res, depth, search, body.ponder === false ? null : ponder);
   }
   const result = await search();
   if (body.ponder === true) ponder(result);
-  return sendJson(res, 200, withSan(result));
+  return sendJson(res, 200, result);
 }
 
-async function streamPositionResult(res, depth, search, { format = (result) => result, afterFinal = null } = {}) {
+async function streamPositionResult(res, depth, search, afterFinal) {
   res.writeHead(200, {
     ...SECURITY_HEADERS,
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -579,10 +559,10 @@ async function streamPositionResult(res, depth, search, { format = (result) => r
   try {
     const result = await search((completed, partialResult) => {
       if (res.destroyed) return;
-      res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: format(partialResult) })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: partialResult })}\n\n`);
     });
     if (res.destroyed) return undefined;
-    res.write(`data: ${JSON.stringify({ type: 'final', result: format(result) })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'final', result })}\n\n`);
     res.end();
     afterFinal?.(result);
     return undefined;
@@ -642,9 +622,9 @@ async function playMoveRequest(req, res, signal) {
   const loseBy = requireInteger(body.loseBy, { name: 'loseBy', defaultValue: 30, min: 20, max: 80 });
   const fullmove = Number(fen.split(' ')[5]) || 1;
   const moveNumber = requireInteger(body.moveNumber, { name: 'moveNumber', defaultValue: fullmove, min: 1, max: 1000 });
-  const { topMoves, bestEvalCp } = await pool.analyzePosition({ fen, depth: 10, multipv: 10, signal });
+  const { topMoves } = await pool.analyzePosition({ fen, depth: 10, multipv: 10, signal });
   const choice = chooseLosingMove(topMoves, { moveNumber, loseBy });
-  return sendJson(res, 200, { fen, mode, uci: choice?.uci ?? null, evalCp: choice?.evalCp ?? bestEvalCp });
+  return sendJson(res, 200, { fen, mode, uci: choice?.uci ?? null, evalCp: choice?.evalCp ?? 0 });
 }
 
 // Sorts moves best first and labels each with its loss against the best one.
@@ -882,6 +862,7 @@ async function handleApi(req, res) {
 
 const publicFiles = new Map([
   ['/index.html', join(ROOT, 'index.html')],
+  ['/overlay.js', join(ROOT, 'overlay.js')],
   ['/src/main.js', join(ROOT, 'src', 'main.js')],
   ['/src/styles.css', join(ROOT, 'src', 'styles.css')],
   ['/src/game-import.js', join(ROOT, 'src', 'game-import.js')],
@@ -892,21 +873,6 @@ const publicFiles = new Map([
   ['/vendor/chessboard-1.0.0.min.js', join(ROOT, 'vendor', 'chessboard-1.0.0.min.js')],
   ['/vendor/chessboard-1.0.0.min.css', join(ROOT, 'vendor', 'chessboard-1.0.0.min.css')]
 ]);
-
-// The overlay is several ordered scripts, listed only in the extension manifest. /overlay.js loads
-// them into a page in that order, from the server it came from.
-const overlayFiles = manifest.content_scripts.flatMap(({ js }) => js);
-for (const file of overlayFiles) publicFiles.set(`/extension/${file}`, join(ROOT, file));
-const OVERLAY_LOADER = `(() => {
-  const base = document.currentScript?.src || location.href;
-  for (const file of ${JSON.stringify(overlayFiles)}) {
-    const script = document.createElement('script');
-    script.src = new URL('/extension/' + file, base).href;
-    script.async = false;
-    document.head.append(script);
-  }
-})();
-`;
 
 // ── Static File Server ──
 function serveStatic(req, res) {
@@ -925,12 +891,6 @@ function serveStatic(req, res) {
   if (decoded.includes('\0')) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Bad Request');
-    return;
-  }
-
-  if (decoded === '/overlay.js') {
-    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME.get('.js'), 'Cache-Control': 'no-cache' });
-    res.end(OVERLAY_LOADER);
     return;
   }
 

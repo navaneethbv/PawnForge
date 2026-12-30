@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { injectOverlay } from './overlay-fixture.js';
+import { readFile } from 'node:fs/promises';
 
 // Board after 1.e4 c6 2.d4 d5 3.e5 Bf5 4.c3 e6 5.Nf3 Nd7 6.Bd3 Ne7 7.h4, so Black is to move.
 const board = 'r2qkb1r/pp1nnppp/2p1p3/3pPb2/3P3P/2PB1N2/PP3PP1/RNBQK2R';
@@ -47,6 +47,10 @@ async function routeAnalysis(page) {
     await route.fulfill({ json: { topMoves: [{ uci: 'h7h6', evalCp: -20, pv: 'h7h6' }] } });
   });
   return fens;
+}
+
+async function injectOverlay(page) {
+  await page.addScriptTag({ content: await readFile('overlay.js', 'utf8') });
 }
 
 test('auto detect reads the side to move from a chess.com move list with clock text', async ({ page }) => {
@@ -161,7 +165,7 @@ test('an overlay whose extension context is invalidated shuts down without unhan
       storage: { local: { get: async () => ({}), set: async () => {} } }
     };
   });
-  await injectOverlay(page, { bridge: false });
+  await injectOverlay(page);
   await expect(page.locator('#pawnforge-hud')).toBeVisible();
   await page.evaluate(() => window.invalidateExtension());
   await expect(page.locator('#pawnforge-hud')).toHaveCount(0, { timeout: 5000 });
@@ -340,13 +344,12 @@ test('minimized and weaker-move settings are saved in extension storage', async 
       storage: { local: { get: async () => ({ minimized: true, weaker: true }), set: async (value) => { Object.assign(window.saved, value); } } }
     };
   });
-  await injectOverlay(page, { open: false });
+  await injectOverlay(page);
   await expect(page.getByRole('button', { name: 'Expand PawnForge Coach' })).toBeVisible();
   await page.getByRole('button', { name: 'Expand PawnForge Coach' }).click();
-  await page.locator('#pawnforge-settings summary').click();
   await expect(page.locator('#pawnforge-weaker')).toBeChecked();
   await page.locator('#pawnforge-weaker').uncheck();
-  await expect.poll(() => page.evaluate(() => window.saved)).toMatchObject({ minimized: false, settingsOpen: true, weaker: false });
+  await expect.poll(() => page.evaluate(() => window.saved)).toMatchObject({ minimized: false, weaker: false });
   // The side to move changes every move, so a manual choice is never saved.
   expect(await page.evaluate(() => 'sideMode' in window.saved)).toBe(false);
 });
@@ -875,7 +878,7 @@ test('detects a change exposed only through the extension FEN relay on an idle b
       }
     };
   }, blackToMove);
-  await injectOverlay(page, { bridge: false });
+  await injectOverlay(page);
   await expect(page.locator('#pawnforge-hint')).toContainText('Source: page FEN');
   const nextFen = blackToMove.replace(' b ', ' w ');
   await page.evaluate((fen) => { window.relayFen = fen; }, nextFen);
@@ -1064,8 +1067,8 @@ test('undo during cancellation retries the original position', async ({ page }) 
 });
 
 const moves = [
-  { uci: 'g1f3', evalCp: 30, pv: 'g1f3 b8c6', san: 'Nf3', sanLine: 'Nf3 Nc6' },
-  { uci: 'e2e4', evalCp: 25, pv: 'e2e4', san: 'e4', sanLine: 'e4' }
+  { uci: 'g1f3', evalCp: 30, pv: 'g1f3 b8c6' },
+  { uci: 'e2e4', evalCp: 25, pv: 'e2e4' }
 ];
 
 // Stands in for the extension APIs, with settings kept in window.stored.
@@ -1196,34 +1199,6 @@ test('changing one setting leaves settings changed in another tab alone', async 
   await page.evaluate(() => { window.stored.depth = 20; });
   await page.locator('#pawnforge-only-my-turn').check();
   expect(await page.evaluate(() => window.stored)).toMatchObject({ depth: 20, onlyMyTurn: true });
-});
-
-test('the panel stays a one-line bar until a board appears, and keeps settings folded', async ({ page }) => {
-  await routeAnalysis(page);
-  await page.setContent('<!doctype html><body>News</body>');
-  await injectOverlay(page, { open: false });
-  await expect(page.locator('#pawnforge-mini-summary')).toHaveText('No board');
-  await expect(page.locator('#pawnforge-hud-body')).toBeHidden();
-  await chessComFixture(page);
-  // setContent replaced the document, so load the overlay again beside a board.
-  await page.evaluate(() => { globalThis.__pawnforge_overlay_loaded = false; });
-  await injectOverlay(page, { open: false });
-  await expect(page.locator('#pawnforge-hud-body')).toBeVisible();
-  await expect(page.locator('#pawnforge-depth')).toBeHidden();
-  await expect(page.locator('#pawnforge-analyze')).toBeVisible();
-  // The board going away for good folds the panel again.
-  await page.evaluate(() => document.querySelector('.board').remove());
-  await expect(page.locator('#pawnforge-hud-body')).toBeHidden({ timeout: 5000 });
-});
-
-test('moves are shown in standard notation when the server sends it', async ({ page }) => {
-  await page.route('**/api/analyze/position', (route) => route.fulfill({ json: { topMoves: moves } }));
-  await page.setContent('<!doctype html><body></body>');
-  await injectOverlay(page);
-  await useStartFen(page);
-  await expect(page.locator('.pawnforge-candidate-move')).toHaveText(['Nf3', 'e4']);
-  await expect(page.locator('#pawnforge-hud-msg')).toContainText('Nf3 Nc6');
-  await expect(page.locator('#pawnforge-mini-summary')).toHaveText('Nf3 +0.30');
 });
 
 test('a hidden tab waits until it is shown before using the engine', async ({ page }) => {

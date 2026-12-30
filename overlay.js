@@ -1,12 +1,1294 @@
 /**
  * PawnForge Coach Overlay.
  *
- * Runs after the scripts in overlay/ (manifest.json lists them in order) as a Chrome
- * content script; the local server's /overlay.js loads the same list. It prefers a
+ * Runs as a content script or directly on a page. It prefers a
  * full FEN exposed by the page, then falls back to reading visible chess pieces from a
  * standard DOM board.
  */
 (() => {
+  function createRules() {
+
+    function isFenLike(value) {
+      if (typeof value !== 'string') return false;
+      const fields = value.trim().split(/\s+/);
+      if (fields.length !== 6 || !/^[wb]$/.test(fields[1])) return false;
+      const rows = fields[0].split('/');
+      if (rows.length !== 8) return false;
+      return rows.every((row) => {
+        let count = 0;
+        for (const token of row) {
+          if (/\d/.test(token)) count += Number(token);
+          else if (/[prnbqkPRNBQK]/.test(token)) count += 1;
+          else return false;
+        }
+        return count === 8;
+      });
+    }
+
+    function normaliseFen(value) {
+      if (!isFenLike(value)) return null;
+      const fields = value.trim().split(/\s+/);
+      return fields.join(' ');
+    }
+
+    function opposite(color) {
+      return color === 'w' ? 'b' : 'w';
+    }
+
+    // Engine scores are from the side to move; show them from White's view like the sites' eval bars.
+    function whiteView(value, sideToMove) {
+      const score = Number(value);
+      return sideToMove === 'b' ? -score : score;
+    }
+
+    function formatEvaluation(value) {
+      const score = Number(value);
+      if (!Number.isFinite(score)) return 'engine';
+      // The server encodes mate in N as ±(100000 - N) from the mover's view.
+      if (Math.abs(score) >= 99000) return `${score > 0 ? '' : '-'}#${100000 - Math.abs(score) || ''}`;
+      const formatted = (score / 100).toFixed(2);
+      return score >= 0 ? `+${formatted}` : formatted;
+    }
+
+    // Mirrors classify() and LOSS_CLAMP_CP in chess-analysis.js so overlay verdicts match game review.
+    const LOSS_CLAMP_CP = 1000;
+
+    function classifyLoss(deltaCp) {
+      if (deltaCp <= 20) return { key: 'best', label: 'Best' };
+      if (deltaCp <= 60) return { key: 'good', label: 'Good' };
+      if (deltaCp <= 150) return { key: 'inaccuracy', label: 'Inaccuracy' };
+      if (deltaCp <= 300) return { key: 'mistake', label: 'Mistake' };
+      return { key: 'blunder', label: 'Blunder' };
+    }
+
+    function clampEval(cp) {
+      return Math.max(-LOSS_CLAMP_CP, Math.min(LOSS_CLAMP_CP, cp));
+    }
+
+    // Squares as numbers: files count from 0 (a) to 7 (h).
+    function fileIndexOf(square) {
+      return square.codePointAt(0) - 97;
+    }
+
+    function squareName(fileIndex, rank) {
+      return `${String.fromCodePoint(97 + fileIndex)}${rank}`;
+    }
+
+    function placementSquares(placement) {
+      const squares = new Map();
+      placement.split('/').forEach((row, rowIndex) => {
+        let file = 0;
+        for (const token of row) {
+          if (/\d/.test(token)) file += Number(token);
+          else squares.set(squareName(file++, 8 - rowIndex), token);
+        }
+      });
+      return squares;
+    }
+
+    function pieceColor(piece) {
+      if (!piece) return null;
+      return piece === piece.toUpperCase() ? 'w' : 'b';
+    }
+
+    // Which squares the mover's pieces left and reached between two positions, and how many opposing
+    // pieces vanished from squares nobody reached (en passant). Null when an opposing piece appeared.
+    function boardChanges(before, after, mover) {
+      const vacated = [];
+      const arrived = [];
+      let capturedElsewhere = 0;
+      for (const square of new Set([...before.keys(), ...after.keys()])) {
+        const was = before.get(square);
+        const now = after.get(square);
+        if (was === now) continue;
+        const moverArrived = pieceColor(now) === mover;
+        if (now && !moverArrived) return null;
+        if (moverArrived) arrived.push(square);
+        if (pieceColor(was) === mover) vacated.push(square);
+        else if (!moverArrived) capturedElsewhere += 1;
+      }
+      return { vacated, arrived, capturedElsewhere };
+    }
+
+    // One piece went from `from` to `to`: a normal move, an en passant capture, or a promotion.
+    function singlePieceMove(from, to, moved, landed, capturedElsewhere) {
+      const isPawn = moved.toLowerCase() === 'p';
+      if (moved === landed) return capturedElsewhere && !isPawn ? null : `${from}${to}`;
+      const promotes = isPawn && /[18]$/.test(to) && !capturedElsewhere;
+      return promotes ? `${from}${to}${landed.toLowerCase()}` : null;
+    }
+
+    // Two pieces moved at once: castling, written as the king's move.
+    function castlingMove(vacated, arrived, before, after) {
+      const holds = (squares, piece) => (square) => squares.get(square)?.toLowerCase() === piece;
+      const kingFrom = vacated.find(holds(before, 'k'));
+      const kingTo = arrived.find(holds(after, 'k'));
+      return kingFrom && kingTo && vacated.some(holds(before, 'r')) ? `${kingFrom}${kingTo}` : null;
+    }
+
+    // Returns the UCI move that turns `beforeFen` into `afterFen`, or null when the two positions
+    // are not exactly one move apart (history navigation, a skipped ply, or a misread board).
+    function inferPlayedMove(beforeFen, afterFen) {
+      const [beforePlacement, mover] = beforeFen.split(' ');
+      const [afterPlacement, nextSide] = afterFen.split(' ');
+      if (nextSide !== opposite(mover)) return null;
+      const before = placementSquares(beforePlacement);
+      const after = placementSquares(afterPlacement);
+      const changes = boardChanges(before, after, mover);
+      if (!changes || changes.capturedElsewhere > 1) return null;
+      const { vacated, arrived, capturedElsewhere } = changes;
+      if (vacated.length === 1 && arrived.length === 1) {
+        return singlePieceMove(vacated[0], arrived[0], before.get(vacated[0]), after.get(arrived[0]), capturedElsewhere);
+      }
+      if (vacated.length === 2 && arrived.length === 2 && !capturedElsewhere) {
+        return castlingMove(vacated, arrived, before, after);
+      }
+      return null;
+    }
+
+    // Scores the move that led to `snapshot` against the best move found in the previous position.
+    // Without `data` (the new position's analysis) only a move the previous search listed can be judged.
+    function judgePlayedMove(previous, snapshot, data = null) {
+      if (!previous || !snapshot?.fen) return null;
+      const uci = inferPlayedMove(previous.fen, snapshot.fen);
+      const best = previous.topMoves[0];
+      if (!uci || !Number.isFinite(Number(best?.evalCp))) return null;
+      const listed = previous.topMoves.find((move) => move.uci === uci);
+      let playedCp = Number(listed?.evalCp);
+      if (!listed) {
+        if (!data) return null;
+        // Evals are from the side to move, so the reply's best score negated is the mover's score.
+        const reply = Number(data.topMoves?.[0]?.evalCp ?? data.bestEvalCp);
+        if (!Number.isFinite(reply)) return null;
+        playedCp = -reply;
+      }
+      const bestCp = Number(best.evalCp);
+      const deltaCp = Math.max(0, clampEval(bestCp) - clampEval(playedCp));
+      const category = uci === best.uci ? classifyLoss(0) : classifyLoss(deltaCp);
+      return { uci, played: listed ?? { uci }, mover: previous.fen.split(' ')[1], category, best, bestCp, playedCp };
+    }
+
+    function pieceNameAt(fen, square) {
+      const rows = String(fen || '').split(' ')[0].split('/');
+      const rank = Number(square?.[1]);
+      const file = square ? fileIndexOf(square) : -1;
+      const row = rows[8 - rank];
+      if (!row || !Number.isInteger(file) || file < 0 || file > 7) return 'piece';
+      let fileIndex = 0;
+      for (const token of row) {
+        if (/\d/.test(token)) {
+          fileIndex += Number(token);
+        } else {
+          if (fileIndex === file) {
+            const names = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
+            return names[token.toLowerCase()] || 'piece';
+          }
+          fileIndex += 1;
+        }
+      }
+      return 'piece';
+    }
+
+    function formatUciMove(uci, separator = ' ➜ ') {
+      const from = uci.slice(0, 2).toUpperCase();
+      const to = uci.slice(2, 4).toUpperCase();
+      const promotion = uci.length > 4 ? `=${uci[4].toUpperCase()}` : '';
+      return `${from}${separator}${to}${promotion}`;
+    }
+
+    // Standard notation when the server sent it, otherwise the from and to squares.
+    function moveLabel(move, separator) {
+      return formatUciMove(move.uci, separator);
+    }
+
+    // What an analysis without any legal move means. The engine scores being mated as mate in 0.
+    function describeGameOver(evalCp) {
+      return Number(evalCp) <= -99000 ? 'Checkmate. The game is over.' : 'Stalemate. The game is a draw.';
+    }
+
+    // "Weaker moves" suggests a line that gives up this much (centipawns) against the best move:
+    // an inaccuracy, never a mistake or blunder.
+    const WEAKER_MIN_LOSS_CP = 40;
+    const WEAKER_MAX_LOSS_CP = 150;
+
+    // The line "Suggest weaker moves" recommends: the biggest loss within the inaccuracy band,
+    // else the closest weaker line under the cap, else the best line when every alternative is worse.
+    function weakerCandidateIndex(candidates) {
+      const bestCp = clampEval(Number(candidates[0]?.evalCp));
+      if (!Number.isFinite(bestCp)) return 0;
+      let chosen = 0;
+      let chosenLoss = -1;
+      candidates.forEach((candidate, index) => {
+        const loss = bestCp - clampEval(Number(candidate?.evalCp));
+        if (index === 0 || !Number.isFinite(loss) || loss > WEAKER_MAX_LOSS_CP) return;
+        const inBand = loss >= WEAKER_MIN_LOSS_CP;
+        const chosenInBand = chosenLoss >= WEAKER_MIN_LOSS_CP;
+        if ((inBand && (!chosenInBand || loss > chosenLoss)) || (!inBand && !chosenInBand && loss > chosenLoss)) {
+          chosen = index;
+          chosenLoss = loss;
+        }
+      });
+      return chosen;
+    }
+
+    // One entry per destination square; promotions reach a square several ways, so keep the best.
+    function bestMovePerTarget(moves) {
+      const byTarget = new Map();
+      for (const move of moves) {
+        const cp = Number(move.evalCp);
+        if (typeof move.uci !== 'string' || !Number.isFinite(cp)) continue;
+        const target = move.uci.slice(2, 4);
+        if (!byTarget.has(target) || cp > byTarget.get(target).cp) byTarget.set(target, { uci: move.uci, target, cp });
+      }
+      return [...byTarget.values()];
+    }
+
+    return {
+      normaliseFen, opposite, whiteView, formatEvaluation, classifyLoss, clampEval, fileIndexOf, squareName, placementSquares, pieceColor, inferPlayedMove, judgePlayedMove, pieceNameAt, moveLabel, describeGameOver, weakerCandidateIndex, bestMovePerTarget
+    };
+  }
+
+  function createBoard(rules) {
+    const { opposite, fileIndexOf, squareName } = rules;
+
+    // A site can add a bigger board after the first one was found, so the page is searched again
+    // this often even while the known board is still usable.
+    const BOARD_RESCAN_MS = 1000;
+    let cachedBoardElement = null;
+    let lastBoardScanAt = 0;
+    // The last square each piece was read on, for pieces the user is now dragging.
+    const restingSquares = new WeakMap();
+
+    // Board piece elements; lichess's drag "ghost" copy of a piece is not on the board.
+    const PIECE_SELECTOR = '.piece:not(.ghost), piece:not(.ghost), [data-piece]:not(.ghost), [data-color][data-type]:not(.ghost), .ct-board-squares > .ct-pieceClass';
+
+    function classText(element) {
+      if (!element) return '';
+      const value = element.getAttribute?.('class');
+      return typeof value === 'string' ? value.toLowerCase() : '';
+    }
+
+    function median(values) {
+      const sorted = values.toSorted((a, b) => a - b);
+      const middle = Math.floor(sorted.length / 2);
+      return sorted.length % 2 ? sorted.at(middle) : (sorted.at(middle - 1) + sorted.at(middle)) / 2;
+    }
+
+    // The board element's box minus its border and padding: some themes draw the squares inset.
+    function contentRect(element) {
+      const rect = element.getBoundingClientRect();
+      const computed = window.getComputedStyle?.(element);
+      if (!computed || !element.offsetWidth || !element.offsetHeight) return rect;
+      const scaleX = rect.width / element.offsetWidth;
+      const scaleY = rect.height / element.offsetHeight;
+      const px = (name) => Number.parseFloat(computed.getPropertyValue(name)) || 0;
+      const left = rect.left + (px('border-left-width') + px('padding-left')) * scaleX;
+      const right = rect.right - (px('border-right-width') + px('padding-right')) * scaleX;
+      const top = rect.top + (px('border-top-width') + px('padding-top')) * scaleY;
+      const bottom = rect.bottom - (px('border-bottom-width') + px('padding-bottom')) * scaleY;
+      if (right - left < 8 || bottom - top < 8) return rect;
+      return { left, top, right, bottom, width: right - left, height: bottom - top, x: left, y: top };
+    }
+
+    // Where pieces name their own square (chess.com: square-<file><rank>), their rendered positions
+    // give the real grid and which way it faces, whatever box the site wraps around the squares
+    // (a board element larger than its squares put every highlight off its square).
+    function gridFromPieces(board, outer) {
+      const items = [];
+      for (const element of board.querySelectorAll('[class*="square-"], [data-square]')) {
+        if (element.closest?.('#pawnforge-hud')) continue;
+        const square = explicitSquare(element);
+        if (!square) continue;
+        const rect = element.getBoundingClientRect();
+        if (rect.width < 4 || rect.height < 4 || rect.width > outer.width / 4 || rect.height > outer.height / 4) continue;
+        items.push({ square, rect });
+      }
+      if (items.length < 2) return null;
+      const width = median(items.map((item) => item.rect.width));
+      const height = median(items.map((item) => item.rect.height));
+      const fits = ['white', 'black'].map((orientation) => {
+        const origins = items.map(({ square, rect }) => {
+          const fileIndex = fileIndexOf(square);
+          const rank = Number(square[1]);
+          const xIndex = orientation === 'black' ? 7 - fileIndex : fileIndex;
+          const yIndex = orientation === 'black' ? rank - 1 : 8 - rank;
+          return { x: rect.left - xIndex * width, y: rect.top - yIndex * height };
+        });
+        const left = median(origins.map((origin) => origin.x));
+        const top = median(origins.map((origin) => origin.y));
+        const inliers = origins.filter((origin) => Math.abs(origin.x - left) < width * 0.25 && Math.abs(origin.y - top) < height * 0.25).length;
+        return { orientation, left, top, inliers };
+      });
+      const [best, other] = fits.toSorted((a, b) => b.inliers - a.inliers);
+      if (best.inliers < 2 || best.inliers === other.inliers || best.inliers < items.length / 2) return null;
+      const rect = { left: best.left, top: best.top, width: width * 8, height: height * 8, x: best.left, y: best.top, right: best.left + width * 8, bottom: best.top + height * 8 };
+      // The grid must lie on the board element; anything else means the pieces are not its squares.
+      const tolerance = Math.max(width, height) * 0.5;
+      if (rect.left < outer.left - tolerance || rect.top < outer.top - tolerance || rect.right > outer.right + tolerance || rect.bottom > outer.bottom + tolerance) return null;
+      return { rect, orientation: best.orientation };
+    }
+
+    // The squares' rectangle on screen and the side the board is seen from.
+    function boardGeometry(element) {
+      const outer = element.getBoundingClientRect();
+      const grid = gridFromPieces(element, outer);
+      if (grid) return grid;
+      return { rect: contentRect(element), orientation: boardOrientation(element) };
+    }
+
+    function boardModelFor(element) {
+      return { element, ...boardGeometry(element) };
+    }
+
+    function boardOrientation(board) {
+      const flipped = board?.closest('.ct-board-squares')?.closest('chess-board')?.getAttribute('flipped');
+      if (flipped && flipped !== 'false') return 'black';
+      const elements = [board, board?.parentElement, board?.parentElement?.parentElement];
+      const attributes = elements.flatMap((element) => [
+        element?.getAttribute?.('data-orientation') || '',
+        element?.getAttribute?.('data-side') || '',
+        element?.getAttribute?.('data-flipped') || '',
+        classText(element)
+      ]).join(' ');
+      const explicitlyFlipped = elements.some((element) => element?.getAttribute?.('data-flipped') === 'true'
+        || element?.getAttribute?.('data-orientation') === 'black');
+      return explicitlyFlipped || /orientation[-_ ]?black|flipped|\bblack[-_ ]?bottom\b/.test(attributes) ? 'black' : 'white';
+    }
+
+    function isSquareBoard(rect) {
+      return rect && rect.width >= 160 && rect.height >= 160 && rect.width / rect.height > 0.72 && rect.width / rect.height < 1.38;
+    }
+
+    function cachedBoardModel() {
+      if (Date.now() - lastBoardScanAt >= BOARD_RESCAN_MS) return null;
+      if (cachedBoardElement?.isConnected && !cachedBoardElement.closest?.('#pawnforge-hud')) {
+        const rect = cachedBoardElement.getBoundingClientRect();
+        if (isSquareBoard(rect)) {
+          const pieceCount = cachedBoardElement.querySelectorAll(PIECE_SELECTOR).length;
+          if (pieceCount > 0 || cachedBoardElement.matches('wc-chess-board, chess-board, cg-board, .cg-board, .ct-board-squares')) {
+            return { ...boardModelFor(cachedBoardElement), area: rect.width * rect.height, pieceCount };
+          }
+        }
+        cachedBoardElement = null;
+      }
+      return null;
+    }
+
+    function findBoardModel() {
+      const cached = cachedBoardModel();
+      if (cached) return cached;
+      lastBoardScanAt = Date.now();
+      const selectors = [
+        'wc-chess-board',
+        'chess-board',
+        'cg-board',
+        '.cg-board',
+        '.ct-board-squares',
+        '[data-board]',
+        '[role="grid"]',
+        '[class*="chessboard" i]',
+        '[class*="chess-board" i]',
+        '[class*="board" i]'
+      ];
+      const candidates = [];
+      const seen = new Set();
+      for (const selector of selectors) {
+        for (const element of document.querySelectorAll(selector)) {
+          if (seen.has(element) || element.id === 'pawnforge-hud' || element.closest?.('#pawnforge-hud')) continue;
+          seen.add(element);
+          const rect = element.getBoundingClientRect();
+          if (isSquareBoard(rect)) candidates.push({ element, rect, area: rect.width * rect.height });
+        }
+      }
+      const scored = candidates.map((candidate) => ({
+        ...candidate,
+        pieceCount: candidate.element.querySelectorAll(PIECE_SELECTOR).length
+      }));
+      // A wrapper around a board holds the same pieces; keep the innermost element so the board's own
+      // orientation markers (lichess: cg-wrap.orientation-black around cg-board) apply.
+      const innermost = scored.filter((outer) => !scored.some((inner) => (
+        inner !== outer && outer.element.contains(inner.element) && inner.pieceCount > 0
+      )));
+      // Prefer the main board's size over piece count: an endgame must not lose to a mini game.
+      const withPieces = innermost.filter((candidate) => candidate.pieceCount > 0);
+      const selected = (withPieces.length ? withPieces : innermost)
+        .toSorted((a, b) => b.area - a.area || b.pieceCount - a.pieceCount)[0];
+      cachedBoardElement = selected?.element ?? null;
+      return selected ? { ...selected, ...boardGeometry(selected.element) } : null;
+    }
+
+    function pieceToken(element) {
+      const text = [
+        element.getAttribute?.('data-piece'),
+        element.getAttribute?.('data-color'),
+        element.getAttribute?.('data-type'),
+        classText(element)
+      ].filter(Boolean).join(' ').toLowerCase()
+        .replace(/\bct-piece-(white|black)(?=pawn|knight|bishop|rook|queen|king)/, '$1 ');
+      const compact = /(?:^|\s)([wb])([pnbrqk])(?:\s|$)/.exec(text);
+      if (compact) return compact[1] === 'w' ? compact[2].toUpperCase() : compact[2];
+      const type = /\b(pawn|knight|bishop|rook|queen|king)\b/.exec(text);
+      if (!type) return null;
+      const pieceByName = { pawn: 'P', knight: 'N', bishop: 'B', rook: 'R', queen: 'Q', king: 'K' };
+      const symbol = pieceByName[type[1]];
+      if (/\bblack\b|\bdark\b/.test(text)) return symbol.toLowerCase();
+      return /\bwhite\b|\blight\b/.test(text) ? symbol : null;
+    }
+
+    function squareFromPoint(rect, x, y, orientation) {
+      const xIndex = Math.max(0, Math.min(7, Math.floor(((x - rect.left) / rect.width) * 8)));
+      const yIndex = Math.max(0, Math.min(7, Math.floor(((y - rect.top) / rect.height) * 8)));
+      const fileIndex = orientation === 'black' ? 7 - xIndex : xIndex;
+      const rank = orientation === 'black' ? yIndex + 1 : 8 - yIndex;
+      return squareName(fileIndex, rank);
+    }
+
+    function explicitSquare(element) {
+      const dataSquare = element.getAttribute?.('data-square') || element.getAttribute?.('data-position');
+      if (/^[a-h][1-8]$/.test(dataSquare || '')) return dataSquare.toLowerCase();
+      const match = /(?:^|\s)square-([1-8])([1-8])(?:\s|$)/.exec(classText(element));
+      if (!match) return null;
+      return squareName(Number(match[1]) - 1, match[2]);
+    }
+
+    // A bare "white" in an aria-label may name the player, so there it must come with "turn" or "move".
+    function sideFromAttribute(attribute, value) {
+      if (value === 'w' || value === 'b') return value;
+      if (attribute !== 'aria-label' && value === 'white') return 'w';
+      if (attribute !== 'aria-label' && value === 'black') return 'b';
+      if (!/turn|move|side/.test(value)) return null;
+      if (/\bwhite\b/.test(value)) return 'w';
+      return /\bblack\b/.test(value) ? 'b' : null;
+    }
+
+    function sideFromClasses(classes) {
+      if (/turn[-_ ]?white|white[-_ ]?to[-_ ]?move|white[-_ ]?turn/.test(classes)) return 'w';
+      return /turn[-_ ]?black|black[-_ ]?to[-_ ]?move|black[-_ ]?turn/.test(classes) ? 'b' : null;
+    }
+
+    function sideFromElement(element) {
+      for (const attribute of ['data-turn', 'data-side-to-move', 'aria-label']) {
+        const side = sideFromAttribute(attribute, (element.getAttribute(attribute) || '').toLowerCase());
+        if (side) return side;
+      }
+      return sideFromClasses(classText(element));
+    }
+
+    function sideFromDom(board) {
+      const elements = [board?.element, board?.element?.parentElement, board?.element?.parentElement?.parentElement];
+      for (const element of elements) {
+        const side = element ? sideFromElement(element) : null;
+        if (side) return side;
+      }
+      return null;
+    }
+
+    // The one or two plies of a numbered move-list row such as "7. h4 h6", or null for other text.
+    function moveRowPlies(value) {
+      const text = String(value || '').replace(/\s+/g, ' ').trim();
+      const number = /^\d+\./.exec(text);
+      if (!number) return null;
+      const plies = text.slice(number[0].length).split(' ').filter(Boolean);
+      return plies.length === 1 || plies.length === 2 ? plies : null;
+    }
+
+    // The highlighted ply in a site's move list is the move that produced the shown position.
+    function sideFromSelectedPly() {
+      // chess.com: <div class="node white-move selected"> (the highlight may sit on a child span).
+      for (const element of document.querySelectorAll('.node.selected, .node .selected, [data-node].selected')) {
+        const node = element.closest('.node, [data-node]');
+        const classes = classText(node);
+        if (/\bwhite-move\b|\bwhite\b/.test(classes)) return 'b';
+        if (/\bblack-move\b|\bblack\b/.test(classes)) return 'w';
+      }
+      // lichess: <l4x><i5z>7</i5z><kwdb class="a1t">h4</kwdb>..., analysis: <index>7.</index><move class="active">.
+      const active = document.querySelector('l4x kwdb.a1t, .tview2 move.active');
+      const previous = active?.previousElementSibling;
+      if (previous) {
+        const tag = previous.tagName.toLowerCase();
+        if (tag === 'i5z') return 'b';
+        if (tag === 'kwdb' || tag === 'move') return 'w';
+        if (tag === 'index') return /\.\.\.\s*$/.test(previous.textContent) ? 'w' : 'b';
+      }
+      return null;
+    }
+
+    // Sites highlight the last move's squares; the piece now on them belongs to the side that just moved.
+    function sideFromLastMoveHighlight(board, squares) {
+      const colors = new Set();
+      for (const element of board.element.querySelectorAll('.last-move, .highlight, [class*="last-move" i]')) {
+        let square = explicitSquare(element);
+        if (!square) {
+          const rect = element.getBoundingClientRect();
+          if (rect.width < 4 || rect.height < 4) continue;
+          square = squareFromPoint(board.rect, rect.left + rect.width / 2, rect.top + rect.height / 2, board.orientation);
+        }
+        const piece = squares.get(square);
+        if (piece) colors.add(piece === piece.toUpperCase() ? 'w' : 'b');
+      }
+      // A user-selected square can carry the same class; conflicting colours mean no answer.
+      return colors.size === 1 ? opposite([...colors][0]) : null;
+    }
+
+    function sideFromMoveListText() {
+      const containers = [...document.querySelectorAll('l4x, .moves, .move-list, .tview2, [class*="move-list" i], [class*="moves" i]')];
+      const scope = containers.length ? containers.flatMap((container) => [...container.querySelectorAll('*')]) : [...document.querySelectorAll('body *')];
+      const rows = [];
+      for (const element of scope) {
+        const row = moveRowPlies(element.textContent);
+        if (row) rows.push(row);
+      }
+      const lastRow = rows.at(-1);
+      if (!lastRow) return null;
+      return lastRow.length === 2 ? 'w' : 'b';
+    }
+
+    // A dragged piece still stands on the square it was lifted from: the move is not played yet.
+    // Chessground marks that square with a "ghost" copy of the piece.
+    function draggedPieceSquare(element, board) {
+      const ghost = board.element.parentElement?.querySelector('.ghost');
+      if (ghost && window.getComputedStyle(ghost).visibility !== 'hidden') {
+        const rect = ghost.getBoundingClientRect();
+        if (rect.width > 2 && rect.height > 2) {
+          return squareFromPoint(board.rect, rect.left + rect.width / 2, rect.top + rect.height / 2, board.orientation);
+        }
+      }
+      return restingSquares.get(element) ?? null;
+    }
+
+    function isVisiblePiece(element) {
+      const { display, visibility, opacity } = window.getComputedStyle(element);
+      return display !== 'none' && visibility !== 'hidden' && Number(opacity || 1) > 0.05;
+    }
+
+    function overlaps(rect, area) {
+      return rect.width > 2 && rect.height > 2 && rect.right > area.left && rect.left < area.right && rect.bottom > area.top && rect.top < area.bottom;
+    }
+
+    // One piece element as { piece, square } when it names its square, or { piece, rect, element } when
+    // only its position on screen tells. Null when it is not a visible piece on the board.
+    function readPiece(element, board) {
+      const piece = pieceToken(element);
+      if (!piece || !isVisiblePiece(element)) return null;
+      const square = explicitSquare(element)
+        ?? (element.classList.contains('dragging') ? draggedPieceSquare(element, board) : null);
+      if (square) return { piece, square };
+      const rect = element.getBoundingClientRect();
+      return overlaps(rect, board.rect) ? { piece, rect, element } : null;
+    }
+
+    // Every piece on the board by square, or null when there are too few to be a position.
+    function readPieces(board) {
+      // One query per kind of markup, in order: when two pieces share a square, the later kind wins.
+      const elements = new Set(PIECE_SELECTOR.split(', ').flatMap((selector) => [...board.element.querySelectorAll(selector)]));
+      const pieces = [...elements].map((element) => readPiece(element, board)).filter(Boolean);
+      if (pieces.length < 2) return null;
+      const explicitPieces = pieces.filter((item) => item.square);
+      const squares = new Map();
+      for (const { piece, square: named, rect, element } of explicitPieces.length >= 2 ? explicitPieces : pieces) {
+        const square = named ?? squareFromPoint(board.rect, rect.left + rect.width / 2, rect.top + rect.height / 2, board.orientation);
+        squares.set(square, piece);
+        if (element) restingSquares.set(element, square);
+      }
+      return squares;
+    }
+
+    // The FEN piece placement field for pieces by square.
+    function placementOf(squares) {
+      const files = [0, 1, 2, 3, 4, 5, 6, 7];
+      return [8, 7, 6, 5, 4, 3, 2, 1].map((rank) => files
+        .map((file) => squares.get(squareName(file, rank)) ?? '1').join('')
+        .replace(/1+/g, (empty) => String(empty.length))).join('/');
+    }
+
+    // Animations and duplicate elements can briefly show a set of pieces no game can have.
+    function isPlausiblePosition(squares) {
+      const pieces = [...squares.values()];
+      const count = (wanted) => pieces.filter((piece) => piece === wanted).length;
+      return pieces.length <= 32 && count('K') === 1 && count('k') === 1 && count('P') <= 8 && count('p') <= 8;
+    }
+
+    // `manualSideFor(placement)` returns the side the user chose for this position, if any.
+    function readDomPosition(manualSideFor) {
+      const board = findBoardModel();
+      const squares = board && readPieces(board);
+      if (!squares) return null;
+      if (!isPlausiblePosition(squares)) return { board, unstable: true };
+      const placement = placementOf(squares);
+      const detectors = [
+        [() => manualSideFor(placement), 'chosen manually'],
+        [() => sideFromDom(board), 'board attributes'],
+        [() => sideFromChessTempo(board), 'turn marker'],
+        [sideFromSelectedPly, 'move list'],
+        [() => sideFromLastMoveHighlight(board, squares), 'last-move highlight'],
+        [sideFromRunningClock, 'running clock'],
+        [sideFromMoveListText, 'move list']
+      ];
+      for (const [detect, sideSource] of detectors) {
+        const side = detect();
+        if (side) return { fen: `${placement} ${side} - - 0 1`, board, source: 'approximate visible board', approximate: true, sideSource };
+      }
+      return { board, sideUnknown: true };
+    }
+
+    function sideFromChessTempo(board) {
+      const holder = board.element.closest('.ct-board-inner-holder');
+      const marker = holder?.querySelector(':scope > .ct-board-to-move-marker');
+      if (marker?.classList.contains('ct-board-to-move-marker-white')) return 'w';
+      if (marker?.classList.contains('ct-board-to-move-marker-black')) return 'b';
+      return null;
+    }
+
+    // lichess (live games): the running clock belongs to the side to move.
+    function sideFromRunningClock() {
+      const classes = classText(document.querySelector('.rclock.running'));
+      if (/\brclock-white\b/.test(classes)) return 'w';
+      if (/\brclock-black\b/.test(classes)) return 'b';
+      return null;
+    }
+
+    function squareRect(board, square) {
+      if (!board || !/^[a-h][1-8]$/.test(square)) return null;
+      const fileIndex = fileIndexOf(square);
+      const rank = Number(square[1]);
+      const xIndex = board.orientation === 'black' ? 7 - fileIndex : fileIndex;
+      const yIndex = board.orientation === 'black' ? rank - 1 : 8 - rank;
+      return {
+        left: board.rect.left + (xIndex * board.rect.width) / 8,
+        top: board.rect.top + (yIndex * board.rect.height) / 8,
+        width: board.rect.width / 8,
+        height: board.rect.height / 8
+      };
+    }
+
+    return {
+      findBoardModel, boardModelFor, boardGeometry, squareFromPoint, readDomPosition, squareRect
+    };
+  }
+
+  function createView() {
+
+    const STYLES = `
+      #pawnforge-hud {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        z-index: 2147483646;
+        width: min(360px, calc(100vw - 32px));
+        max-height: calc(100dvh - 32px);
+        display: flex;
+        flex-direction: column;
+        box-sizing: border-box;
+        padding: 14px;
+        border: 1px solid rgba(34, 197, 94, 0.45);
+        border-radius: 14px;
+        background: rgba(15, 23, 42, 0.97);
+        box-shadow: 0 16px 42px rgba(0, 0, 0, 0.48);
+        color: #e2e8f0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 12px;
+        line-height: 1.4;
+        user-select: none;
+      }
+      #pawnforge-hud[hidden] { display: none; }
+      #pawnforge-hud [hidden] { display: none !important; }
+      #pawnforge-hud, #pawnforge-hud * { box-sizing: border-box; }
+      #pawnforge-hud-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 10px;
+        cursor: move;
+      }
+      #pawnforge-hud-title {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        color: #fff;
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: 0.01em;
+      }
+      #pawnforge-hud-title-mark { color: #4ade80; font-size: 18px; }
+      .pawnforge-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        color: #cbd5e1;
+        cursor: pointer;
+        font-size: 11px;
+        white-space: nowrap;
+      }
+      .pawnforge-toggle input { position: absolute; opacity: 0; pointer-events: none; }
+      .pawnforge-slider {
+        position: relative;
+        display: inline-block;
+        width: 30px;
+        height: 17px;
+        border-radius: 17px;
+        background: #475569;
+        transition: background 160ms ease;
+      }
+      .pawnforge-slider::before {
+        content: "";
+        position: absolute;
+        left: 2px;
+        top: 2px;
+        width: 13px;
+        height: 13px;
+        border-radius: 50%;
+        background: #fff;
+        transition: transform 160ms ease;
+      }
+      .pawnforge-toggle input:checked + .pawnforge-slider { background: #16a34a; }
+      .pawnforge-toggle input:checked + .pawnforge-slider::before { transform: translateX(13px); }
+      #pawnforge-hud-body { color: #94a3b8; overflow-y: auto; }
+      #pawnforge-hud-msg { min-height: 34px; }
+      #pawnforge-hud-body > label { display: block; margin-top: 4px; }
+      #pawnforge-verdict:empty { display: none; }
+      #pawnforge-verdict {
+        margin-bottom: 8px;
+        border-left: 3px solid var(--pawnforge-verdict-color, #4ade80);
+        border-radius: 6px;
+        padding: 6px 8px;
+        background: rgba(255, 255, 255, 0.05);
+        color: #e2e8f0;
+      }
+      .pawnforge-verdict-label { color: var(--pawnforge-verdict-color, #4ade80); font-weight: 700; margin-right: 6px; }
+      .pawnforge-verdict-detail { margin-top: 3px; color: #cbd5e1; font-size: 11px; }
+      .pawnforge-pointer-verdict {
+        border: 3px dashed #f97316;
+        border-radius: 8px;
+        background: rgba(249, 115, 22, 0.22);
+        animation: pawnforge-fade 3.5s ease-out forwards;
+      }
+      @keyframes pawnforge-fade {
+        0%, 70% { opacity: 1; }
+        100% { opacity: 0; }
+      }
+      .pawnforge-control-row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        margin-top: 8px;
+      }
+      .pawnforge-control-row label { flex: 0 0 auto; color: #cbd5e1; font-size: 11px; }
+      .pawnforge-control-row input,
+      .pawnforge-control-row select {
+        min-width: 0;
+        flex: 1 1 auto;
+        height: 28px;
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        border-radius: 6px;
+        padding: 0 7px;
+        background: rgba(30, 41, 59, 0.95);
+        color: #f8fafc;
+        font: inherit;
+      }
+      .pawnforge-control-row button,
+      .pawnforge-candidate-pill {
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        border-radius: 6px;
+        background: rgba(51, 65, 85, 0.8);
+        color: #e2e8f0;
+        cursor: pointer;
+        font: inherit;
+      }
+      .pawnforge-control-row button { height: 28px; padding: 0 9px; white-space: nowrap; }
+      .pawnforge-control-row button:hover,
+      .pawnforge-control-row button:focus-visible,
+      .pawnforge-candidate-pill:hover,
+      .pawnforge-candidate-pill:focus-visible,
+      .pawnforge-candidate-pill.active {
+        border-color: #22c55e;
+        background: rgba(34, 197, 94, 0.2);
+        color: #fff;
+        outline: none;
+      }
+      .pawnforge-candidate-pill:focus-visible { outline: 2px solid #86efac; outline-offset: -2px; }
+      .pawnforge-position-actions { flex-wrap: wrap; }
+      #pawnforge-copy-status { margin-top: 0; }
+      .pawnforge-hint { margin-top: 8px; color: #94a3b8; font-size: 11px; }
+      .pawnforge-move-tag {
+        display: inline-block;
+        margin-right: 6px;
+        border-radius: 6px;
+        padding: 3px 8px;
+        background: rgba(34, 197, 94, 0.18);
+        color: #4ade80;
+        font-size: 15px;
+        font-weight: 700;
+      }
+      .pawnforge-eval-tag {
+        display: inline-block;
+        border-radius: 5px;
+        padding: 2px 6px;
+        background: rgba(255, 255, 255, 0.1);
+        color: #f1f5f9;
+        font-weight: 600;
+      }
+      .pawnforge-eval-bar {
+        position: relative;
+        height: 14px;
+        margin-bottom: 8px;
+        border-radius: 7px;
+        overflow: hidden;
+        background: #1e293b;
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        transition: opacity 140ms ease;
+      }
+      .pawnforge-eval-bar.pawnforge-analyzing { opacity: 0.55; }
+      .pawnforge-eval-fill {
+        height: 100%;
+        width: 50%;
+        background: linear-gradient(90deg, #f8fafc, #e2e8f0);
+        transition: width 180ms ease;
+      }
+      .pawnforge-eval-bar-label {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 10px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        color: #0f172a;
+        text-shadow: 0 0 4px rgba(248, 250, 252, 0.9), 0 0 2px rgba(248, 250, 252, 0.9);
+        pointer-events: none;
+      }
+      .pawnforge-candidate-list { display: flex; flex-direction: column; gap: 4px; margin-top: 9px; }
+      .pawnforge-candidate-pill {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        width: 100%;
+        padding: 4px 8px;
+        font-size: 11px;
+        text-align: left;
+      }
+      .pawnforge-candidate-rank { width: 20px; color: #94a3b8; }
+      .pawnforge-candidate-move { flex: 1 1 auto; font-weight: 600; }
+      .pawnforge-candidate-eval { font-variant-numeric: tabular-nums; }
+      .pawnforge-candidate-note { color: #fbbf24; font-size: 10px; }
+      .pawnforge-header-actions { display: flex; align-items: center; gap: 8px; }
+      #pawnforge-minimize {
+        width: 24px;
+        height: 24px;
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        border-radius: 6px;
+        background: rgba(51, 65, 85, 0.8);
+        color: #e2e8f0;
+        cursor: pointer;
+        font: inherit;
+        font-size: 14px;
+        line-height: 1;
+      }
+      #pawnforge-minimize:hover, #pawnforge-minimize:focus-visible { border-color: #22c55e; outline: none; }
+      #pawnforge-mini-summary { display: none; color: #f1f5f9; font-size: 12px; font-weight: 600; white-space: nowrap; }
+      #pawnforge-hud.pawnforge-minimized { width: auto; max-width: calc(100vw - 32px); padding: 8px 10px; }
+      #pawnforge-hud.pawnforge-minimized #pawnforge-hud-header { margin-bottom: 0; }
+      #pawnforge-hud.pawnforge-minimized #pawnforge-hud-body { display: none; }
+      #pawnforge-hud.pawnforge-minimized #pawnforge-mini-summary:not(:empty) { display: block; }
+      #pawnforge-hud.pawnforge-minimized #pawnforge-hud-title-text { display: none; }
+      .pawnforge-pointer {
+        position: fixed;
+        z-index: 2147483645;
+        pointer-events: none;
+        box-sizing: border-box;
+      }
+      .pawnforge-pointer-origin {
+        border: 3px solid #ef4444;
+        border-radius: 8px;
+        background: rgba(239, 68, 68, 0.2);
+        box-shadow: 0 0 18px rgba(239, 68, 68, 0.95), inset 0 0 10px rgba(239, 68, 68, 0.38);
+        animation: pawnforge-pulse 1.35s infinite alternate ease-in-out;
+      }
+      .pawnforge-pointer-target {
+        border: 3px solid #ef4444;
+        border-radius: 8px;
+        background: rgba(239, 68, 68, 0.38);
+        box-shadow: 0 0 18px rgba(239, 68, 68, 0.9), inset 0 0 12px rgba(239, 68, 68, 0.34);
+      }
+      .pawnforge-pointer-arrow {
+        overflow: visible;
+        filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.65));
+      }
+      .pawnforge-piece-origin {
+        border: 3px dashed #38bdf8;
+        border-radius: 8px;
+        background: rgba(56, 189, 248, 0.16);
+      }
+      .pawnforge-piece-move {
+        display: flex;
+        align-items: flex-start;
+        justify-content: flex-end;
+        border: 3px solid var(--pawnforge-score-color, #4ade80);
+        border-radius: 8px;
+        background: color-mix(in srgb, var(--pawnforge-score-color, #4ade80) 24%, transparent);
+      }
+      .pawnforge-piece-move-label {
+        margin: 2px;
+        border-radius: 4px;
+        padding: 1px 4px;
+        background: var(--pawnforge-score-color, #4ade80);
+        color: #0f172a;
+        font: 700 11px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .pawnforge-piece-move-best { box-shadow: 0 0 14px var(--pawnforge-score-color, #4ade80); }
+      @keyframes pawnforge-pulse {
+        from { transform: scale(0.96); opacity: 0.78; }
+        to { transform: scale(1.04); opacity: 1; }
+      }
+      .pawnforge-toggle input:focus-visible + .pawnforge-slider { outline: 2px solid #86efac; outline-offset: 2px; }
+      @media (prefers-reduced-motion: reduce) {
+        .pawnforge-pointer-origin { animation: none; }
+        #pawnforge-hud, #pawnforge-hud * { transition: none !important; }
+      }
+      @media (max-width: 540px) {
+        #pawnforge-hud { right: 12px; bottom: 12px; }
+      }
+    `;
+
+    function renderPanel(hud) {
+    hud.innerHTML = `
+      <div id="pawnforge-hud-header">
+        <div id="pawnforge-hud-title"><span id="pawnforge-hud-title-mark" aria-hidden="true">♟</span> <span id="pawnforge-hud-title-text">PawnForge Coach</span></div>
+        <div id="pawnforge-mini-summary" aria-live="polite"></div>
+        <div class="pawnforge-header-actions">
+          <label class="pawnforge-toggle" title="Toggle coach assistance">
+            <input type="checkbox" id="pawnforge-coach-switch" checked />
+            <span class="pawnforge-slider" aria-hidden="true"></span>
+            <span>Coach</span>
+          </label>
+          <button id="pawnforge-minimize" type="button" aria-label="Minimize PawnForge Coach" aria-expanded="true" aria-controls="pawnforge-hud-body" title="Minimize">–</button>
+        </div>
+      </div>
+      <div id="pawnforge-hud-body">
+        <div id="pawnforge-verdict" role="status" aria-live="polite"></div>
+        <div id="pawnforge-eval-bar" class="pawnforge-eval-bar" hidden aria-label="Position evaluation bar">
+          <div id="pawnforge-eval-fill" class="pawnforge-eval-fill"></div>
+          <span id="pawnforge-eval-bar-label" class="pawnforge-eval-bar-label"></span>
+        </div>
+        <div id="pawnforge-hud-msg" role="status" aria-live="polite">Looking for a chess position...</div>
+        <label><input id="pawnforge-approximate" type="checkbox" /> Analyze approximate DOM position (special move rights unknown)</label>
+        <label title="Suggest a move that gives up some advantage (an inaccuracy), never a mistake or blunder"><input id="pawnforge-weaker" type="checkbox" /> Suggest weaker moves</label>
+        <div id="pawnforge-hud-candidates" class="pawnforge-candidate-list" title="Evaluations are from White's point of view, like the lichess and chess.com eval bars"></div>
+        <div class="pawnforge-control-row">
+          <label for="pawnforge-side">Side</label>
+          <select id="pawnforge-side" aria-label="Side to move">
+            <option value="auto">Auto detect</option>
+            <option value="w">White to move</option>
+            <option value="b">Black to move</option>
+          </select>
+          <button id="pawnforge-analyze" type="button">Analyze</button>
+        </div>
+        <div class="pawnforge-control-row" id="pawnforge-bot-row" hidden>
+          <label for="pawnforge-bot-mode">Vs bot</label>
+          <select id="pawnforge-bot-mode" aria-label="Suggestion mode against a computer opponent">
+            <option value="coach">Coach (best lines)</option>
+            <optgroup label="Play at rated strength">
+              <option value="elo:1320">Elo 1320</option>
+              <option value="elo:1600">Elo 1600</option>
+              <option value="elo:1900">Elo 1900</option>
+              <option value="elo:2200">Elo 2200</option>
+              <option value="elo:2500">Elo 2500</option>
+            </optgroup>
+            <optgroup label="Throw the game">
+              <option value="lose:25">Lose by ~move 25</option>
+              <option value="lose:30">Lose by ~move 30</option>
+              <option value="lose:40">Lose by ~move 40</option>
+              <option value="lose:50">Lose by ~move 50</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="pawnforge-control-row">
+          <label for="pawnforge-depth">Depth</label>
+          <select id="pawnforge-depth" aria-label="Engine search depth">
+            <option value="8">8 (fastest)</option>
+            <option value="12">12</option>
+            <option value="16">16</option>
+            <option value="20">20 (strongest)</option>
+          </select>
+          <label for="pawnforge-lines">Lines</label>
+          <select id="pawnforge-lines" aria-label="Candidate lines">
+            <option value="1">1 (fastest)</option>
+            <option value="3">3</option>
+            <option value="5" selected>5</option>
+          </select>
+        </div>
+        <div class="pawnforge-control-row">
+          <label for="pawnforge-movetime">Time cap</label>
+          <select id="pawnforge-movetime" aria-label="Time cap per move">
+            <option value="0">None (full depth)</option>
+            <option value="150">150 ms (bullet)</option>
+            <option value="300">300 ms (blitz)</option>
+            <option value="500">500 ms (fast)</option>
+            <option value="1000">1000 ms</option>
+          </select>
+        </div>
+        <label title="Draw arrows for the top 3 candidate moves at once"><input id="pawnforge-multi-arrows" type="checkbox" /> Show top 3 arrows</label>
+        <label title="Pause suggestions while waiting for the opponent to move"><input id="pawnforge-only-my-turn" type="checkbox" /> Only on my turn</label>
+        <label title="Select one of your pieces on the board to score every move it can make"><input id="pawnforge-piece-scores" type="checkbox" /> Score a piece's moves when I select it</label>
+        <div class="pawnforge-control-row">
+          <label for="pawnforge-piece-format">Score as</label>
+          <select id="pawnforge-piece-format" aria-label="How piece move scores are shown">
+            <option value="mover">For the side moving (+ is good)</option>
+            <option value="white">From White's view</option>
+            <option value="loss">Loss vs best move (0 is best)</option>
+          </select>
+        </div>
+        <div class="pawnforge-hint" id="pawnforge-piece-status" role="status" aria-live="polite"></div>
+        <div class="pawnforge-control-row">
+          <label for="pawnforge-fen">FEN</label>
+          <input id="pawnforge-fen" type="text" autocomplete="off" spellcheck="false" placeholder="Optional position FEN" aria-label="Optional position FEN" />
+          <button id="pawnforge-use-fen" type="button">Use FEN</button>
+        </div>
+        <div class="pawnforge-control-row pawnforge-position-actions">
+          <button id="pawnforge-live-board" type="button" hidden>Follow board</button>
+          <button id="pawnforge-copy-fen" type="button" disabled>Copy FEN</button>
+          <button id="pawnforge-open-position" type="button" disabled>Open in PawnForge</button>
+          <span class="pawnforge-hint" id="pawnforge-copy-status" role="status"></span>
+        </div>
+        <div class="pawnforge-control-row">
+          <label for="pawnforge-endpoint">API</label>
+          <input id="pawnforge-endpoint" type="url" autocomplete="off" spellcheck="false" aria-label="PawnForge API endpoint" />
+          <button id="pawnforge-save-endpoint" type="button">Save</button>
+        </div>
+        <div class="pawnforge-hint" id="pawnforge-hint">The overlay reads a page FEN when available, then visible board pieces.</div>
+      </div>
+    `;
+    }
+
+    function placeOnSquare(element, rect) {
+      element.style.left = `${rect.left + 2}px`;
+      element.style.top = `${rect.top + 2}px`;
+      element.style.width = `${Math.max(0, rect.width - 4)}px`;
+      element.style.height = `${Math.max(0, rect.height - 4)}px`;
+    }
+
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+
+    const MULTI_ARROW_STYLES = [
+      { stroke: 'rgba(239, 68, 68, 0.85)', fill: 'rgba(239, 68, 68, 0.92)', scale: 1 },
+      { stroke: 'rgba(56, 189, 248, 0.62)', fill: 'rgba(56, 189, 248, 0.72)', scale: 0.82 },
+      { stroke: 'rgba(245, 158, 11, 0.52)', fill: 'rgba(245, 158, 11, 0.62)', scale: 0.72 }
+    ];
+
+    function buildArrowShapes(board, origin, target, { stroke, fill, scale }) {
+      const x1 = origin.left - board.rect.left + origin.width / 2;
+      const y1 = origin.top - board.rect.top + origin.height / 2;
+      const x2 = target.left - board.rect.left + target.width / 2;
+      const y2 = target.top - board.rect.top + target.height / 2;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const distance = Math.hypot(dx, dy);
+      if (distance < 4) return [];
+
+      const ux = dx / distance;
+      const uy = dy / distance;
+      const squareSize = Math.min(origin.width, origin.height);
+      const headLen = Math.max(10, Math.min(squareSize * 0.42, distance * 0.45)) * scale;
+      const headWidth = headLen * 0.78;
+      const shaftWidth = Math.max(3, squareSize * 0.16 * scale);
+      const startOffset = Math.min(squareSize * 0.22, distance * 0.2);
+      const sx = x1 + ux * startOffset;
+      const sy = y1 + uy * startOffset;
+      const bx = x2 - ux * headLen;
+      const by = y2 - uy * headLen;
+      const px = -uy * (headWidth / 2);
+      const py = ux * (headWidth / 2);
+
+      const line = document.createElementNS(SVG_NS, 'line');
+      line.setAttribute('x1', sx.toFixed(1));
+      line.setAttribute('y1', sy.toFixed(1));
+      line.setAttribute('x2', bx.toFixed(1));
+      line.setAttribute('y2', by.toFixed(1));
+      line.setAttribute('stroke', stroke);
+      line.setAttribute('stroke-width', shaftWidth.toFixed(1));
+      line.setAttribute('stroke-linecap', 'round');
+
+      const head = document.createElementNS(SVG_NS, 'polygon');
+      head.setAttribute('points', `${x2.toFixed(1)},${y2.toFixed(1)} ${(bx + px).toFixed(1)},${(by + py).toFixed(1)} ${(bx - px).toFixed(1)},${(by - py).toFixed(1)}`);
+      head.setAttribute('fill', fill);
+      return [line, head];
+    }
+
+    function pieceMarker(className, kind, square) {
+      const marker = document.createElement('div');
+      marker.className = `pawnforge-pointer ${className}`;
+      marker.dataset.pawnforgePointer = kind;
+      marker.dataset.square = square;
+      return marker;
+    }
+
+    return {
+      STYLES, renderPanel, SVG_NS, MULTI_ARROW_STYLES, buildArrowShapes, placeOnSquare, pieceMarker
+    };
+  }
+
+  function engineClientModule() {
+
+    // `status` is the HTTP status of a reply; it stays undefined when the server could not be reached.
+    function engineError(message, status) {
+      return Object.assign(new Error(message || 'Engine error.'), { status });
+    }
+
+    // The server-sent events of a streamed reply, parsed.
+    function analysisEvents(response) {
+      let buffer = '';
+      return response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+          const events = (buffer + chunk).split(/\r?\n\r?\n/);
+          buffer = events.pop();
+          for (const event of events) {
+            const line = event.split('\n').find((entry) => entry.startsWith('data: '));
+            if (line) controller.enqueue(JSON.parse(line.slice(6)));
+          }
+        }
+      }));
+    }
+
+    // Resolves with the final result; `onPartial` receives each completed depth on the way.
+    function readStreamResult(response, onPartial) {
+      const reader = analysisEvents(response).getReader();
+      const next = () => reader.read().then(({ done, value: event }) => {
+        if (done) throw new Error('Analysis stream ended before completion.');
+        if (event.type === 'final') return event.result;
+        if (event.type === 'error') throw engineError(event.error, event.status ?? 500);
+        if (event.type === 'partial') onPartial(event.result, event.depth, event.targetDepth);
+        return next();
+      });
+      return next().finally(() => reader.cancel().catch(() => { }));
+    }
+
+    // `runtime` is chrome.runtime inside the extension, or null when the script runs in the page.
+    function createEngineClient({ runtime, getEndpoint }) {
+      // Persistent streaming port reused across requests in this tab.
+      let streamPort = null;
+      const streamHandlers = new Map();
+
+      function disconnectStreamPort() {
+        if (!streamPort) return;
+        const port = streamPort;
+        streamPort = null;
+        try { port.disconnect(); } catch { /* Port already disconnected. */ }
+        const handlers = [...streamHandlers.values()];
+        streamHandlers.clear();
+        for (const handler of handlers) handler.reject(new Error('Extension relay disconnected.'));
+      }
+
+      function ensureStreamPort() {
+        if (streamPort) return streamPort;
+        const port = runtime.connect({ name: 'pawnforge-stream' });
+        streamPort = port;
+        port.onDisconnect.addListener(() => {
+          if (streamPort === port) streamPort = null;
+          const reason = runtime.lastError?.message || 'Extension relay disconnected.';
+          const handlers = [...streamHandlers.values()];
+          streamHandlers.clear();
+          for (const handler of handlers) handler.reject(new Error(reason));
+        });
+        port.onMessage.addListener((message) => {
+          const handler = streamHandlerFor(message);
+          if (!handler) return;
+          const event = message?.type === 'chunk' ? message.payload : message;
+          if (event?.type === 'partial') handler.onPartial(event.result, event.depth, event.targetDepth);
+          if (event?.type === 'final') handler.resolve(event.result);
+          // An error inside the stream came from a server that answered; a relay error may not have.
+          if (event?.type === 'error') handler.reject(engineError(event.error, event.status ?? (event === message ? undefined : 500)));
+        });
+        return port;
+      }
+
+      function streamHandlerFor(message) {
+        if (message?.requestId !== undefined) return streamHandlers.get(message.requestId);
+        if (streamHandlers.size === 1) return streamHandlers.values().next().value;
+        return null;
+      }
+
+      function streamPortRequest(payload, { channel, relayId, controller, onPartial }) {
+        return new Promise((resolve, reject) => {
+          const { signal } = controller;
+          signal.throwIfAborted();
+          const port = ensureStreamPort();
+          let settled = false;
+          const finish = (callback, value) => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            streamHandlers.delete(relayId);
+            callback(value);
+          };
+          const onAbort = () => {
+            try {
+              port.postMessage({ type: 'cancel-analysis', channel, requestId: relayId });
+            } catch { /* Port already disconnected. */ }
+            finish(reject, signal.reason);
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          streamHandlers.set(relayId, {
+            onPartial,
+            resolve: (value) => finish(resolve, value),
+            reject: (error) => finish(reject, error)
+          });
+          try {
+            port.postMessage({ type: 'analyze-position', channel, requestId: relayId, endpoint: getEndpoint(), payload });
+          } catch (error) {
+            disconnectStreamPort();
+            finish(reject, error);
+          }
+        });
+      }
+
+      // Each channel has its own relay slot, so piece move scores never cancel the main analysis.
+      async function relayEngineRequest(payload, { channel, relayId, controller, onPartial }) {
+        const { signal } = controller;
+        signal.throwIfAborted();
+        if (onPartial && typeof runtime.connect === 'function') {
+          return streamPortRequest(payload, { channel, relayId, controller, onPartial });
+        }
+        const cancel = () => {
+          try {
+            runtime.sendMessage({ type: 'cancel-analysis', channel, requestId: relayId }).catch(() => { });
+          } catch { /* An orphaned extension has no relay left to cancel. */ }
+        };
+        signal.addEventListener('abort', cancel, { once: true });
+        try {
+          const result = await runtime.sendMessage({ type: 'analyze-position', channel, requestId: relayId, endpoint: getEndpoint(), payload });
+          if (result?.error) throw engineError(result.error, result.status);
+          return result.data;
+        } finally {
+          signal.removeEventListener('abort', cancel);
+        }
+      }
+
+      async function engineRequest(payload, { channel, relayId, controller, directUrl = getEndpoint(), directBody = payload, onPartial = null }) {
+        if (runtime) return relayEngineRequest(payload, { channel, relayId, controller, onPartial });
+
+        const response = await fetch(directUrl, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(onPartial ? { ...directBody, stream: true } : directBody),
+          signal: controller.signal
+        });
+        const contentType = response.headers?.get('content-type') ?? '';
+        if (onPartial && response.ok && contentType.includes('text/event-stream') && response.body) {
+          return readStreamResult(response, onPartial);
+        }
+        const data = await response.json();
+        if (!response.ok) throw engineError(data.error || `Engine returned HTTP ${response.status}`, response.status);
+        return data;
+      }
+
+      return { request: engineRequest, disconnect: disconnectStreamPort };
+    }
+
+    return { createEngineClient };
+  }
+
   const root = globalThis;
   const existingHud = document.getElementById('pawnforge-hud');
 
@@ -26,12 +1308,13 @@
 
   root.__pawnforge_overlay_loaded = true;
 
+  const rules = createRules();
   const {
     normaliseFen, whiteView, formatEvaluation, classifyLoss, clampEval, placementSquares, pieceColor,
     judgePlayedMove, pieceNameAt, moveLabel, describeGameOver, weakerCandidateIndex, bestMovePerTarget
-  } = root.__pawnforgeOverlay.rules;
-  const { findBoardModel, boardModelFor, boardGeometry, squareFromPoint, readDomPosition, squareRect } = root.__pawnforgeOverlay.board;
-  const { STYLES, renderPanel, SVG_NS, MULTI_ARROW_STYLES, buildArrowShapes, placeOnSquare, pieceMarker } = root.__pawnforgeOverlay.view;
+  } = rules;
+  const { findBoardModel, boardModelFor, boardGeometry, squareFromPoint, readDomPosition, squareRect } = createBoard(rules);
+  const { STYLES, renderPanel, SVG_NS, MULTI_ARROW_STYLES, buildArrowShapes, placeOnSquare, pieceMarker } = createView();
 
   const DEFAULT_ENDPOINT = 'http://127.0.0.1:4173/api/analyze/position';
   const isExtension = Boolean(root.chrome?.runtime?.id);
@@ -64,10 +1347,6 @@
   let botMode = 'coach';
   let botGameDetected = false;
   let minimized = false;
-  // Pages without a board show only the one-line bar, unless the user expands it there.
-  let boardMissing = true;
-  let boardMissingSince = 0;
-  let expandedWithoutBoard = false;
   let lastPositionKey = '';
   let manualFen = null;
   let failedAnalysis = null;
@@ -98,7 +1377,7 @@
   let lastPositionReadAt = 0;
   let viewportRaf = 0;
   let pointerElements = [];
-  const engine = root.__pawnforgeOverlay.engineClient.createEngineClient({ runtime: extensionRuntime, getEndpoint: () => endpoint });
+  const engine = engineClientModule().createEngineClient({ runtime: extensionRuntime, getEndpoint: () => endpoint });
   // Client-side LRU cache for instant back/forward navigation.
   const POSITION_CACHE_MAX = 150;
   const positionCache = new Map();
@@ -127,8 +1406,6 @@
   const POSITION_STABILITY_MS = 80;
   const INITIAL_RETRY_MS = 1000;
   const MAX_RETRY_MS = 8000;
-  // Sites remove the board for a moment between games; only a longer absence collapses the panel.
-  const BOARD_MISSING_MS = 2000;
 
   const style = document.createElement('style');
   style.id = 'pawnforge-style';
@@ -174,7 +1451,6 @@
   const pieceScoresEl = hud.querySelector('#pawnforge-piece-scores');
   const pieceFormatEl = hud.querySelector('#pawnforge-piece-format');
   const pieceStatusEl = hud.querySelector('#pawnforge-piece-status');
-  const settingsEl = hud.querySelector('#pawnforge-settings');
   endpointEl.value = endpoint;
   applyMinimized();
 
@@ -249,6 +1525,21 @@
   }
 
   // Asks page-fen-bridge.js, which can see the page's own objects, for a FEN.
+  function readIsolatedWorldFen() {
+    const callFen = (owner) => {
+      try { return owner?.fen?.(); } catch { return null; }
+    };
+    const candidates = [
+      callFen(root.game),
+      callFen(root.chess),
+      root.__PAWNFORGE_FEN__,
+      document.querySelector('input#fenInput, input[name="fen"], input.fen')?.value,
+      // lichess analysis board: <div class="pair"><label>FEN</label><input class="copyable" value="...">
+      ...[...document.querySelectorAll('.pair input.copyable')].map((input) => input.value)
+    ];
+    return candidates.map(normaliseFen).find(Boolean) || null;
+  }
+
   function readBridgedFen() {
     const replyEvent = `pawnforge:fen:${crypto.getRandomValues(new Uint32Array(2)).join('-')}`;
     let responded = false;
@@ -263,13 +1554,13 @@
     } finally {
       document.removeEventListener(replyEvent, onReply);
     }
-    return { responded, fen: responded ? normaliseFen(raw) : null };
+    return { responded, fen: responded ? normaliseFen(raw) : readIsolatedWorldFen() };
   }
 
   function readPageFen() {
     const bridged = readBridgedFen();
     // If the MAIN-world bridge responded with no FEN, skip the executeScript IPC round-trip.
-    if (bridged.responded || !isExtension || !extensionRuntime?.sendMessage) {
+    if (bridged.fen || bridged.responded || !isExtension || !extensionRuntime?.sendMessage) {
       return Promise.resolve(bridged.fen);
     }
     if (!extensionContextAlive()) {
@@ -492,7 +1783,7 @@
       : '';
     const turn = (currentSnapshot?.fen || '').split(' ')[1] === 'b' ? 'Black' : 'White';
     const pieceName = pieceNameAt(currentSnapshot?.fen, candidate.uci.slice(0, 2));
-    const moveLine = candidate.sanLine ?? (typeof candidate.pv === 'string' ? candidate.pv.split(/\s+/).slice(0, 5).join(' ') : '');
+    const moveLine = (typeof candidate.pv === 'string' ? candidate.pv.split(/\s+/).slice(0, 5).join(' ') : '');
     msgEl.replaceChildren();
     const summary = document.createElement('div');
     const move = document.createElement('span');
@@ -577,12 +1868,8 @@
     }
   }
 
-  function isCollapsed() {
-    return minimized || (boardMissing && !expandedWithoutBoard);
-  }
-
   function applyMinimized() {
-    const collapsed = isCollapsed();
+    const collapsed = minimized;
     if (minimizeEl.getAttribute('aria-expanded') === String(!collapsed)) return;
     hud.classList.toggle('pawnforge-minimized', collapsed);
     minimizeEl.textContent = collapsed ? '+' : '–';
@@ -593,17 +1880,9 @@
   }
 
   function toggleMinimized() {
-    minimized = !isCollapsed();
-    expandedWithoutBoard = !minimized;
+    minimized = !minimized;
     applyMinimized();
     saveSettings('minimized');
-  }
-
-  function setBoardMissing(missing) {
-    if (!missing) boardMissingSince = 0;
-    else boardMissingSince ||= Date.now();
-    boardMissing = missing && (boardMissing || Date.now() - boardMissingSince >= BOARD_MISSING_MS);
-    applyMinimized();
   }
 
   // True only when the opponent is a computer: chess.com's computer play pages, or a lichess game
@@ -828,7 +2107,6 @@
     lastPositionKey = '';
     currentSnapshot = snapshot?.unstable || snapshot?.sideUnknown ? snapshot : null;
     clearAnalysisUi();
-    setBoardMissing(!currentSnapshot);
     if (snapshot?.unstable) {
       setMessage('Waiting for the board to settle...');
       setHint('The site is animating or exposing duplicate pieces.');
@@ -837,7 +2115,7 @@
       setHint('The site exposes pieces but not the side to move.');
     } else {
       setMessage('No chess position found on this page.');
-      setHint('Open a chessboard, or paste a full FEN under Settings.');
+      setHint('Open a chessboard, or paste a full FEN.');
       miniSummaryEl.textContent = 'No board';
     }
   }
@@ -853,7 +2131,7 @@
     lastPositionKey = '';
     currentSnapshot = snapshot;
     clearAnalysisUi();
-    setMessage('Board found. Press Analyze to use the visible pieces, or paste a full FEN under Settings.');
+    setMessage('Board found. Press Analyze to use the visible pieces, or paste a full FEN.');
     setHint('DOM pieces do not reveal castling, en passant, or draw counters, so live analysis waits for you to opt in.');
     return false;
   }
@@ -948,7 +2226,6 @@
       showMissingPosition(snapshot);
       return;
     }
-    setBoardMissing(false);
     if (!allowApproximatePosition(snapshot, optIn) || !positionIsStable(snapshot.fen, force, snapshot.source)) return;
     if (!force && snapshot.fen === lastPositionKey) {
       currentSnapshot = snapshot;
@@ -1037,11 +2314,11 @@
 
   // `error.status` is the server's HTTP status, or undefined when it could not be reached.
   function describeFailure({ status } = {}) {
-    if (status === undefined) return { message: 'Engine unavailable. Start PawnForge and check the API address under Settings.', canRetry: true };
+    if (status === undefined) return { message: 'Engine unavailable. Start PawnForge and check the API address.', canRetry: true };
     if (status === 429) return { message: 'The engine is busy.', canRetry: true };
     if (status === 503) return { message: 'Stockfish is not ready on the PawnForge server.', canRetry: true };
     if (status >= 500) return { message: 'The engine could not finish this search.', canRetry: true };
-    if (status === 400) return { message: 'PawnForge cannot analyze this position.', advice: 'Check the side to move, or paste a full FEN under Settings.', canRetry: false };
+    if (status === 400) return { message: 'PawnForge cannot analyze this position.', advice: 'Check the side to move, or paste a full FEN.', canRetry: false };
     return { message: 'PawnForge refused the request.', advice: 'Update and restart the local PawnForge server, then choose Analyze.', canRetry: false };
   }
 
@@ -1178,7 +2455,6 @@
       apply('approximate', isBoolean, (value) => { approximateEl.checked = value; });
       apply('weaker', isBoolean, (value) => { weakerEl.checked = value; });
       apply('minimized', isBoolean, (value) => { minimized = value; });
-      apply('settingsOpen', isBoolean, (value) => { settingsEl.open = value; });
       apply('depth', (value) => DEPTH_CHOICES.includes(value), (value) => { depth = value; });
       apply('multiPv', (value) => MULTI_PV_CHOICES.has(value), (value) => { multiPv = value; });
       apply('movetime', (value) => MOVETIME_CHOICES.has(value), (value) => { movetime = value; });
@@ -1219,7 +2495,6 @@
     ['multiArrows', () => multiArrows],
     ['onlyMyTurn', () => onlyMyTurn],
     ['minimized', () => minimized],
-    ['settingsOpen', () => settingsEl.open],
     ['botMode', () => botMode],
     ['pieceScores', () => pieceScoresEnabled],
     ['pieceScoreFormat', () => pieceScoreFormat],
@@ -1381,10 +2656,6 @@
   });
   switchEl.addEventListener('change', () => setActive(switchEl.checked));
   minimizeEl.addEventListener('click', toggleMinimized);
-  settingsEl.querySelector('summary').addEventListener('click', () => {
-    // The panel opens or closes after this event.
-    window.setTimeout(() => saveSettings('settingsOpen'), 0);
-  });
   weakerEl.addEventListener('change', () => {
     const changed = ['weaker'];
     if (weakerEl.checked && multiPv < 3) {

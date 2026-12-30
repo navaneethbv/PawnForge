@@ -40,7 +40,6 @@
     }
   }
 
-  // The only place that knows where pages keep their FEN.
   function readFen() {
     const values = [
       callFen(window.game),

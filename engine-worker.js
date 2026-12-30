@@ -6,6 +6,7 @@ export class EngineWorker {
   resetActiveDeadline = null;
   // True when the current job's search was stopped just before its deadline, so its result is incomplete.
   stoppedEarly = false;
+  wrapUpDue = false;
 
   // `setupCommands` (for example `setoption name Hash value 64`) are sent after `uci` on every (re)start.
   constructor(binary, { timeoutMs = 15000, maxPending = 8, setupCommands = [], wrapUpMs = Math.min(1500, timeoutMs / 4) } = {}) {
@@ -55,6 +56,8 @@ export class EngineWorker {
     if (!session || session.error) throw session?.error || new Error('Engine stopped');
     if (command.startsWith('go ') && !command.startsWith('go perft')) session.searching = true;
     session.proc.stdin.write(`${command}\n`);
+    // Engine startup or a preceding command may have consumed the search budget.
+    if (command.startsWith('go ') && this.wrapUpDue) this.finishSearch();
   }
 
   async waitFor(predicate, timeoutMs = 4000) {
@@ -144,7 +147,11 @@ export class EngineWorker {
         const armTimer = (ms) => {
           clearTimeout(timer);
           clearTimeout(wrapUpTimer);
-          wrapUpTimer = setTimeout(() => this.finishSearch(), Math.max(0, ms - this.wrapUpMs));
+          this.wrapUpDue = false;
+          wrapUpTimer = setTimeout(() => {
+            this.wrapUpDue = true;
+            this.finishSearch();
+          }, Math.max(0, ms - this.wrapUpMs));
           timer = setTimeout(() => this.stop(new Error('Engine job deadline exceeded')), ms);
         };
         armTimer(deadline - Date.now());
@@ -162,6 +169,7 @@ export class EngineWorker {
       } finally {
         clearTimeout(timer);
         clearTimeout(wrapUpTimer);
+        this.wrapUpDue = false;
         this.resetActiveDeadline = null;
         if (this.session) this.session.jobAbort = null;
         signal?.removeEventListener('abort', abort);

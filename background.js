@@ -207,36 +207,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 
-// The files the manifest injects into a world, in order, so both ways of loading the overlay match.
-function contentScriptFiles(world) {
-  return chrome.runtime.getManifest().content_scripts
-    .filter((script) => (script.world ?? 'ISOLATED') === world)
-    .flatMap((script) => script.js);
-}
-
-// Asks page-fen-bridge.js for the FEN. Runs in the page's MAIN world; injected functions are
-// serialised, so it cannot use anything outside its own body.
-function requestFenFromBridge() {
-  const replyEvent = 'pawnforge:fen:relay';
-  let fen = null;
-  const onReply = (event) => { fen = event.detail || null; };
-  document.addEventListener(replyEvent, onReply);
-  document.dispatchEvent(new CustomEvent('pawnforge:get-fen', { detail: replyEvent }));
-  document.removeEventListener(replyEvent, onReply);
-  return fen;
-}
-
-async function readPageFen(tabId) {
-  const target = { tabId };
-  // The bridge ignores a second load, so this is safe when the page already has it.
-  await chrome.scripting.executeScript({ target, world: 'MAIN', files: contentScriptFiles('MAIN') });
-  const results = await chrome.scripting.executeScript({ target, world: 'MAIN', func: requestFenFromBridge });
-  return results?.[0]?.result || null;
+// Runs in the page’s MAIN world. Injected functions must contain their own helpers.
+function readFenFromPage() {
+  const readChessComBoard = () => {
+    try {
+      const boards = [...document.querySelectorAll('wc-chess-board, chess-board')];
+      const area = (element) => { const rect = element.getBoundingClientRect(); return rect.width * rect.height; };
+      const board = boards.toSorted((a, b) => area(b) - area(a))[0];
+      return typeof board?.game?.getFEN === 'function' ? board.game.getFEN() : null;
+    } catch (_error) {
+      // The site's board object can throw mid-update; the other sources below still apply.
+      return null;
+    }
+  };
+  const values = [
+    typeof window.game?.fen === 'function' ? window.game.fen() : null,
+    typeof window.chess?.fen === 'function' ? window.chess.fen() : null,
+    window.__PAWNFORGE_FEN__,
+    readChessComBoard(),
+    document.querySelector('input#fenInput, input[name="fen"], input.fen')?.value,
+    // lichess analysis board: <div class="pair"><label>FEN</label><input class="copyable" value="...">
+    ...[...document.querySelectorAll('.pair input.copyable')].map((input) => input.value)
+  ];
+  return values.find((value) => typeof value === 'string' && /^[^\s/]+(?:\/[^\s/]+){7} [wb] /.test(value.trim())) || null;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== 'read-page-fen' || !sender.tab?.id) return undefined;
-  readPageFen(sender.tab.id).then((fen) => sendResponse({ fen }), () => sendResponse({ fen: null }));
+  chrome.scripting.executeScript({
+    target: { tabId: sender.tab.id },
+    world: 'MAIN',
+    func: readFenFromPage
+  }).then((results) => {
+    sendResponse({ fen: results?.[0]?.result || null });
+  }).catch(() => {
+    sendResponse({ fen: null });
+  });
   return true;
 });
 
@@ -246,9 +252,9 @@ chrome.action.onClicked.addListener(async (tab) => {
     await chrome.tabs.sendMessage(tab.id, { type: 'toggle-overlay' });
   } catch (_error) {
     try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', files: contentScriptFiles('MAIN') }).catch(() => {});
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: contentScriptFiles('ISOLATED') });
-      // A freshly loaded overlay starts with Coach on, so toggling it here would turn it off.
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', files: ['page-fen-bridge.js'] }).catch(() => {});
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['overlay.js'] });
+      // The first injection starts Coach. Only subsequent clicks should toggle it.
     } catch (_injectionError) {
       // Chrome pages that disallow content scripts are handled by the HUD hint.
     }

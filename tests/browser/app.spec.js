@@ -1,5 +1,4 @@
 import { test, expect } from '@playwright/test';
-import { injectOverlay } from './overlay-fixture.js';
 import { readFile } from 'node:fs/promises';
 import { Chess } from '../../vendor/chess.js';
 import { connect } from 'node:net';
@@ -42,7 +41,7 @@ test('opens the overlay position in Move Explorer with a separate saved history'
   await expect(page.locator('#board .square-e4 img')).toHaveCount(1);
 
   const fen = 'rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3';
-  await injectOverlay(page);
+  await page.addScriptTag({ content: await readFile('overlay.js', 'utf8') });
   await page.locator('#pawnforge-endpoint').fill('http://127.0.0.1:4189/api/analyze/position');
   await page.locator('#pawnforge-save-endpoint').click();
   await page.locator('#pawnforge-fen').fill(fen);
@@ -126,7 +125,7 @@ test('DOM overlay requires opting into approximate analysis', async ({ page }) =
   await load(page);
   await page.locator('#fenInput').evaluate(el => el.remove());
   await page.locator('#board').evaluate(el => { el.dataset.turn = 'w'; });
-  await injectOverlay(page);
+  await page.addScriptTag({ content: await readFile('overlay.js', 'utf8') });
   await expect(page.locator('#pawnforge-hud-msg')).toContainText('Press Analyze');
   await page.locator('#pawnforge-endpoint').fill('http://127.0.0.1:4189/api/analyze/position');
   await page.locator('#pawnforge-save-endpoint').click();
@@ -148,7 +147,7 @@ test('overlay keeps an endpoint entered before stored settings finish loading', 
       } }
     };
   });
-  await injectOverlay(page);
+  await page.addScriptTag({ content: await readFile('overlay.js', 'utf8') });
   const typed = 'http://127.0.0.1:4189/api/analyze/position';
   await page.locator('#pawnforge-endpoint').fill(typed);
   await page.locator('#pawnforge-side').selectOption('w');
@@ -225,7 +224,7 @@ test('overlay polling does not discard an analysis slower than its poll interval
     await new Promise(resolve => setTimeout(resolve, 1800));
     await route.fulfill({ json: { topMoves: [{ uci: 'e2e4', evalCp: 20 }] } });
   });
-  await injectOverlay(page);
+  await page.addScriptTag({ content: await readFile('overlay.js', 'utf8') });
   await expect(page.locator('#pawnforge-hud-candidates button').first()).toBeVisible();
   expect(requests).toBe(1);
 });
@@ -995,17 +994,4 @@ test('game review Next mistake button jumps directly between turning points', as
   await expect(page.locator('#navNextMistake')).toBeEnabled();
   await page.locator('#navNextMistake').click();
   await expect(page.locator('.game-move.active')).toHaveText('g6');
-});
-
-test('the server loads the overlay scripts through one file and adds standard notation', async ({ page, request }) => {
-  await load(page);
-  await page.addScriptTag({ url: '/overlay.js' });
-  await expect(page.locator('#pawnforge-hud')).toBeVisible();
-  const reply = await request.post('/api/analyze/position', { data: { fen: start, settings: { depth: 6, multiPv: 1 } } });
-  const [move] = (await reply.json()).topMoves;
-  expect(move.sanLine.split(' ')[0]).toBe(move.san);
-  expect(move.san).toMatch(/^(?:[a-h][34]|N[acfh]3)$/);
-  // Mate in one: the check mark only exists in standard notation.
-  const mate = await request.post('/api/analyze/position', { data: { fen: '6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1', settings: { depth: 6, multiPv: 1 } } });
-  expect((await mate.json()).topMoves[0]).toMatchObject({ uci: 'a1a8', san: 'Ra8#' });
 });

@@ -223,11 +223,10 @@ The Coach overlay loads only on Chess.com, Lichess, ChessTempo, and chess.org, i
 It does not request access to unrelated websites.
 ChessTempo and chess.org use generic board detection or manual FEN input; site-specific automatic detection is covered for Chess.com and Lichess.
 It reads the exact position from chess.com boards and from the lichess analysis board, so those need no approximation.
-It calls the local Stockfish API through the extension background worker and highlights the recommended origin and destination squares in blue.
+It calls the local Stockfish API through the extension background worker and highlights the recommended origin and destination squares in red.
 DOM-only reconstruction requires opting into approximate analysis because visible pieces do not reveal castling rights, en passant, or draw counters.
 Auto detect uses the site's turn metadata, the selected move-list entry, the last-move highlight, or a running lichess clock, and falls back to the bottom move-list row, so a completed white and black pair means White moves next while a row containing only White's move means Black moves next.
-Engine options, the FEN field and the API address are under **Settings** in the panel. On pages without a board the panel stays a one-line bar.
-The Depth selector trades speed for strength (8 to 20). A search that reaches the server's time limit returns its last completed depth.
+The Depth selector trades speed for strength (8 to 20).
 The overlay lists the engine's five best moves, best first, and the minimize button collapses it to a one-line bar that keeps analysing and shows the suggested move.
 **Suggest weaker moves** recommends a line that gives up about 0.4 to 1.5 pawns against the best move (an inaccuracy), never a mistake or blunder; when no line qualifies it suggests the best move.
 **Vs bot** appears only in games against a computer: Chess.com's computer play pages (`/play/computer`, `/game/computer`), and Lichess games against the Stockfish AI or a BOT account.

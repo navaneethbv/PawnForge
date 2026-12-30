@@ -142,3 +142,13 @@ test('a search near its deadline is stopped and its result kept', async t => {
   assert.deepEqual(reply, { line: 'bestmove e2e4', stoppedEarly: true });
   await worker.run(async w => assert.equal(w.stoppedEarly, false));
 });
+
+test('a search starting after the wrap-up timer still returns its best move', async t => {
+  const worker = await fixture(t, { timeoutMs: 3000, wrapUpMs: 3000 });
+  await worker.run(async w => {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    w.send('go depth 20');
+    assert.equal(await w.waitFor(line => line.startsWith('bestmove')), 'bestmove e2e4');
+    assert.equal(w.stoppedEarly, true);
+  });
+});

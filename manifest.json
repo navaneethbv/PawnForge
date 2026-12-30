@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PawnForge Coach Overlay",
-  "version": "0.7.0",
+  "version": "0.6.0",
   "description": "Shows the next Stockfish move over chessboards in Chrome.",
   "action": {
     "default_title": "Toggle PawnForge Coach"
@@ -43,10 +43,6 @@
         "*://*.chess.org/*"
       ],
       "js": [
-        "overlay/rules.js",
-        "overlay/board.js",
-        "overlay/view.js",
-        "overlay/engine-client.js",
         "overlay.js"
       ],
       "run_at": "document_idle"

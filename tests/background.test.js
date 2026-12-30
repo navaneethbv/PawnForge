@@ -166,3 +166,30 @@ test('stream port disconnect reads runtime.lastError and aborts active requests'
   assert.equal(lastErrorRead, true);
   assert.equal(signal.aborted, true);
 });
+
+test('the first toolbar click loads the overlay without switching it off again', async () => {
+  const manifest = JSON.parse(await readFile('manifest.json', 'utf8'));
+  const injected = [];
+  const messages = [];
+  let loaded = false;
+  let click;
+  const chrome = {
+    runtime: { onMessage: { addListener: () => {} }, getManifest: () => manifest },
+    tabs: {
+      onRemoved: { addListener: () => {} },
+      sendMessage: async (_tabId, message) => {
+        if (!loaded) throw new Error('Receiving end does not exist.');
+        messages.push(message.type);
+      }
+    },
+    scripting: { executeScript: async ({ files }) => { injected.push(...files); loaded = true; } },
+    action: { onClicked: { addListener: listener => { click = listener; } } }
+  };
+  vm.runInNewContext(await readFile('background.js', 'utf8'), { chrome, URL, AbortController, setTimeout, clearTimeout });
+  const tab = { id: 1, url: 'https://lichess.org/analysis' };
+  await click(tab);
+  assert.deepEqual(injected, manifest.content_scripts.flatMap(({ js }) => js));
+  assert.deepEqual(messages, []);
+  await click(tab);
+  assert.deepEqual(messages, ['toggle-overlay']);
+});

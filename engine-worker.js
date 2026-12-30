@@ -2,11 +2,15 @@ import { spawn } from 'node:child_process';
 
 export class EngineWorker {
   // `setupCommands` (for example `setoption name Hash value 64`) are sent after `uci` on every (re)start.
-  constructor(binary, { timeoutMs = 15000, maxPending = 8, setupCommands = [] } = {}) {
+  constructor(binary, { timeoutMs = 15000, maxPending = 8, setupCommands = [], wrapUpMs = Math.min(1500, timeoutMs / 4) } = {}) {
     this.binary = binary;
     this.setupCommands = setupCommands;
     this.timeoutMs = timeoutMs;
     this.maxPending = maxPending;
+    // This long before a job's deadline its search is asked to stop and report what it has.
+    this.wrapUpMs = wrapUpMs;
+    // True when the current job's search was stopped that way, so its result is incomplete.
+    this.stoppedEarly = false;
     this.pending = 0;
     this.queue = Promise.resolve();
     this.session = null;
@@ -70,6 +74,14 @@ export class EngineWorker {
     }
   }
 
+  // Ends the running search but keeps its job: the engine answers `stop` with its best move so far.
+  finishSearch() {
+    const session = this.session;
+    if (!session?.searching || session.error || session.jobAbort) return;
+    this.stoppedEarly = true;
+    this.send('stop');
+  }
+
   // Interrupts an active search with UCI `stop`, waits for `bestmove` so no search output can
   // leak into the next job, then drains to `readyok`; skips `stop` when no search is active so
   // non-search jobs (such as perft) recover immediately without restarting the process.
@@ -115,6 +127,8 @@ export class EngineWorker {
       signal?.throwIfAborted();
       if (Date.now() >= deadline) throw Object.assign(new Error('Engine queue timeout'), { statusCode: 503 });
       let timer;
+      let wrapUpTimer;
+      this.stoppedEarly = false;
       const abort = () => {
         if (!this.session?.ready) {
           this.stop(signal.reason);
@@ -128,6 +142,8 @@ export class EngineWorker {
         if (!this.session || this.session.error) { this.stop(); this.start(); }
         const armTimer = (ms) => {
           clearTimeout(timer);
+          clearTimeout(wrapUpTimer);
+          wrapUpTimer = setTimeout(() => this.finishSearch(), Math.max(0, ms - this.wrapUpMs));
           timer = setTimeout(() => this.stop(new Error('Engine job deadline exceeded')), ms);
         };
         armTimer(deadline - Date.now());
@@ -144,6 +160,7 @@ export class EngineWorker {
         throw error;
       } finally {
         clearTimeout(timer);
+        clearTimeout(wrapUpTimer);
         this.resetActiveDeadline = null;
         if (this.session) this.session.jobAbort = null;
         signal?.removeEventListener('abort', abort);

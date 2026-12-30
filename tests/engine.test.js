@@ -131,3 +131,14 @@ test('aborts a non-search job without waiting for bestmove or restarting the eng
   assert.ok(Date.now() - started < 150, 'non-search abort should not wait for a 200ms bestmove timeout');
   assert.equal(await pidOf(), beforePid, 'non-search abort should keep the same process alive');
 });
+
+test('a search near its deadline is stopped and its result kept', async t => {
+  const worker = await fixture(t, { timeoutMs: 1200, wrapUpMs: 900 });
+  const reply = await worker.run(async w => {
+    w.send('go depth 20');
+    const line = await w.waitFor(entry => entry.startsWith('bestmove'));
+    return { line, stoppedEarly: w.stoppedEarly };
+  });
+  assert.deepEqual(reply, { line: 'bestmove e2e4', stoppedEarly: true });
+  await worker.run(async w => assert.equal(w.stoppedEarly, false));
+});

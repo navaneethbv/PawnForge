@@ -12,7 +12,7 @@ The repository root is a Manifest V3 Chrome extension as well as the PawnForge w
 
 The extension background worker calls `http://127.0.0.1:4173` by default.
 Only HTTP loopback endpoints with the `/api/analyze/position` path are accepted.
-If the server uses another port, update the API field in the overlay and choose Save.
+If the server uses another port, open **Settings** in the overlay, update the API field and choose Save.
 
 ## How position detection works
 
@@ -34,6 +34,12 @@ Highlights stay attached to the board used for that analysis, including when vie
 Choose **Use FEN** to analyze a pasted position or **Follow board** to resume automatic tracking.
 **Copy FEN** copies the exact position shown in the panel when a full FEN is available. **Open in PawnForge** opens it in Move Explorer on the configured local server. The new tab keeps a separate board history.
 The panel lists up to five engine moves, best first. Selecting a move keeps it highlighted as the search deepens, as long as it remains among the candidates.
+Moves are shown in standard notation (`Nf3`).
+Depth, lines, scoring, FEN and API controls are under **Settings**. Each change is stored on its own, so tabs do not undo each other's settings.
+On pages without a board the panel stays a one-line bar until a board appears or you expand it.
+Tabs in the background do not start new searches; they resume when you return to them.
+A piece you are holding still counts as standing on its original square, so nothing is analysed until you drop it.
+If a search fails or reaches the server's time limit, the lines from the last completed depth stay on screen.
 The minimize button collapses the panel to a one-line bar that keeps analysing, highlights the suggested move on the board, and shows it with the last move's verdict.
 **Suggest weaker moves** selects the line with the largest loss between 0.4 and 1.5 pawns against the best move; if none qualifies it takes the closest weaker line under 1.5 pawns, and otherwise the best move.
 
@@ -49,8 +55,21 @@ The option starts off. The first time you turn it on, PawnForge shows a reminder
 The search uses the Depth setting, capped at 16 so a queen's 27 moves still return quickly.
 The Depth selector sets the engine search depth (8, 12, 16 or 20); changing it starts a fresh blunder-detector history because evaluations from different depths are not comparable.
 
-The overlay can render red origin and destination pointers over any visible square-based or DOM-backed chessboard.
+The overlay can render blue origin and destination pointers over any visible square-based or DOM-backed chessboard.
 A canvas-only board without a page FEN needs a manually pasted FEN because browser content scripts cannot reliably recover hidden canvas state.
+
+## Source layout
+
+`manifest.json` lists the scripts in load order, and every other loader (toolbar injection, the server's `/overlay.js`, the tests) reads that list.
+
+| File | Role |
+|---|---|
+| `page-fen-bridge.js` | Runs in the page's own world; the only code that reads FENs from site objects and fields |
+| `overlay/rules.js` | FEN helpers, score formatting and move verdicts, without any DOM access |
+| `overlay/board.js` | Finds the board, reads pieces and the side to move, maps squares to pixels |
+| `overlay/view.js` | Panel markup, styles and arrow shapes |
+| `overlay/engine-client.js` | Requests to the local server, through the extension relay or directly |
+| `overlay.js` | Ties them together: state, settings, polling and rendering |
 
 ## Scope and privacy
 

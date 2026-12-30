@@ -94,7 +94,7 @@ function relayPosition(message, key, sendResponse) {
     : { fen: message.payload?.fen, settings: engineSettings(message.payload?.settings) };
   fetchEngine(port, body, controller.signal, Boolean(play)).then(async (response) => {
     const data = await response.json();
-    sendResponse(response.ok ? { data } : { error: data.error || `HTTP ${response.status}` });
+    sendResponse(response.ok ? { data } : { error: data.error || `HTTP ${response.status}`, status: response.status });
   }).catch((err) => sendResponse({ error: err.message })).finally(() => {
     clearTimeout(timer);
     if (requests.get(key) === request) requests.delete(key);
@@ -105,7 +105,7 @@ function relayPosition(message, key, sendResponse) {
 async function relayStream(response, post) {
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(data.error || `HTTP ${response.status}`);
+    throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { status: response.status });
   }
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('text/event-stream') || !response.body) {
@@ -161,7 +161,7 @@ chrome.runtime.onConnect?.addListener((port) => {
     const controller = new AbortController();
     const request = { controller, requestId: message.requestId };
     const tag = message.requestId !== undefined ? { requestId: message.requestId } : {};
-    const timer = setTimeout(() => controller.abort(new Error('Analysis request timed out.')), 20000);
+    const timer = setTimeout(() => controller.abort(Object.assign(new Error('Analysis request timed out.'), { status: 504 })), 20000);
     activeControllers.add(controller);
 
     try {
@@ -174,7 +174,7 @@ chrome.runtime.onConnect?.addListener((port) => {
       await relayStream(response, (payload) => post({ type: 'chunk', ...tag, payload }));
     } catch (error) {
       if (!controller.signal.aborted || error?.message === 'Analysis request timed out.') {
-        post({ type: 'error', ...tag, error: error.message });
+        post({ type: 'error', ...tag, error: error.message, ...(error.status ? { status: error.status } : {}) });
       }
     } finally {
       clearTimeout(timer);
@@ -206,43 +206,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 
-// Runs in the page's MAIN world, where site objects such as chess.com's board element are visible.
-// Injected functions are serialised, so helpers must live inside this function.
-function readFenFromPage() {
-  const readChessComBoard = () => {
-    try {
-      const boards = [...document.querySelectorAll('wc-chess-board, chess-board')];
-      const area = (element) => { const rect = element.getBoundingClientRect(); return rect.width * rect.height; };
-      const board = boards.toSorted((a, b) => area(b) - area(a))[0];
-      return typeof board?.game?.getFEN === 'function' ? board.game.getFEN() : null;
-    } catch (_error) {
-      // The site's board object can throw mid-update; the other sources below still apply.
-      return null;
-    }
-  };
-  const values = [
-    typeof window.game?.fen === 'function' ? window.game.fen() : null,
-    typeof window.chess?.fen === 'function' ? window.chess.fen() : null,
-    window.__PAWNFORGE_FEN__,
-    readChessComBoard(),
-    document.querySelector('input#fenInput, input[name="fen"], input.fen')?.value,
-    // lichess analysis board: <div class="pair"><label>FEN</label><input class="copyable" value="...">
-    ...[...document.querySelectorAll('.pair input.copyable')].map((input) => input.value)
-  ];
-  return values.find((value) => typeof value === 'string' && /^[^\s/]+(?:\/[^\s/]+){7} [wb] /.test(value.trim())) || null;
+// The files the manifest injects into a world, in order, so both ways of loading the overlay match.
+function contentScriptFiles(world) {
+  return chrome.runtime.getManifest().content_scripts
+    .filter((script) => (script.world ?? 'ISOLATED') === world)
+    .flatMap((script) => script.js);
+}
+
+// Asks page-fen-bridge.js for the FEN. Runs in the page's MAIN world; injected functions are
+// serialised, so it cannot use anything outside its own body.
+function requestFenFromBridge() {
+  const replyEvent = 'pawnforge:fen:relay';
+  let fen = null;
+  const onReply = (event) => { fen = event.detail || null; };
+  document.addEventListener(replyEvent, onReply);
+  document.dispatchEvent(new CustomEvent('pawnforge:get-fen', { detail: replyEvent }));
+  document.removeEventListener(replyEvent, onReply);
+  return fen;
+}
+
+async function readPageFen(tabId) {
+  const target = { tabId };
+  // The bridge ignores a second load, so this is safe when the page already has it.
+  await chrome.scripting.executeScript({ target, world: 'MAIN', files: contentScriptFiles('MAIN') });
+  const results = await chrome.scripting.executeScript({ target, world: 'MAIN', func: requestFenFromBridge });
+  return results?.[0]?.result || null;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== 'read-page-fen' || !sender.tab?.id) return undefined;
-  chrome.scripting.executeScript({
-    target: { tabId: sender.tab.id },
-    world: 'MAIN',
-    func: readFenFromPage
-  }).then((results) => {
-    sendResponse({ fen: results?.[0]?.result || null });
-  }).catch(() => {
-    sendResponse({ fen: null });
-  });
+  readPageFen(sender.tab.id).then((fen) => sendResponse({ fen }), () => sendResponse({ fen: null }));
   return true;
 });
 
@@ -252,9 +245,9 @@ chrome.action.onClicked.addListener(async (tab) => {
     await chrome.tabs.sendMessage(tab.id, { type: 'toggle-overlay' });
   } catch (_error) {
     try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', files: ['page-fen-bridge.js'] }).catch(() => {});
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['overlay.js'] });
-      await chrome.tabs.sendMessage(tab.id, { type: 'toggle-overlay' });
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', files: contentScriptFiles('MAIN') }).catch(() => {});
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: contentScriptFiles('ISOLATED') });
+      // A freshly loaded overlay starts with Coach on, so toggling it here would turn it off.
     } catch (_injectionError) {
       // Chrome pages that disallow content scripts are handled by the HUD hint.
     }

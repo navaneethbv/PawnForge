@@ -8,6 +8,7 @@ import {
 import http from 'node:http';
 import os from 'node:os';
 import { createReadStream, existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -109,7 +110,8 @@ const diskCache = ENGINE_VERSION && cacheDirSetting !== 'off'
 if (diskCache) void diskCache.prune();
 
 // Returns a cached engine result from memory or disk, or computes and stores it in both.
-async function cachedResult(key, compute) {
+// A result that `isComplete` rejects (a search cut short by its deadline) is returned but not stored.
+async function cachedResult(key, compute, isComplete = () => true) {
   if (cache.has(key)) return cache.get(key);
   const stored = await diskCache?.get(key);
   if (stored !== undefined) {
@@ -117,6 +119,7 @@ async function cachedResult(key, compute) {
     return stored;
   }
   const value = await compute();
+  if (!isComplete()) return value;
   cache.set(key, value);
   void diskCache?.set(key, value);
   return value;
@@ -151,6 +154,7 @@ async function collectPositionAnalysis(worker, fen, onDepth) {
   let checkmateScore = null;
   const variations = new Map();
   let completedVariations = new Map();
+  let completedDepth = 0;
   const buildResult = (map = variations) => {
     const topMoves = [...map.values()].sort((a, b) => a.rank - b.rank);
     const bestEvalCp = topMoves[0]?.evalCp ?? checkmateScore ?? 0;
@@ -162,7 +166,9 @@ async function collectPositionAnalysis(worker, fen, onDepth) {
     if (line.startsWith('bestmove')) {
       // If a time cap stopped Stockfish partway through a depth, keep the last complete MultiPV set.
       const finalMap = variations.size < completedVariations.size ? completedVariations : variations;
-      return buildResult(finalMap);
+      if (!worker.stoppedEarly) return buildResult(finalMap);
+      if (finalMap.size === 0) throw new HttpError(503, 'The engine ran out of time.');
+      return { ...buildResult(finalMap), stoppedAtDepth: finalMap === variations ? currentDepth : completedDepth };
     }
     if (/ score mate 0(?: |$)/.test(line)) {
       checkmateScore = parseScore('mate', 0);
@@ -171,7 +177,10 @@ async function collectPositionAnalysis(worker, fen, onDepth) {
     if (!variation || variation.depth < currentDepth) continue;
     const { depth, rank, evalCp, bound, pv, uci } = variation;
     if (depth > currentDepth) {
-      if (variations.size > 0) completedVariations = new Map(variations);
+      if (variations.size > 0) {
+        completedVariations = new Map(variations);
+        completedDepth = currentDepth;
+      }
       if (currentDepth >= 4) onDepth?.(currentDepth, buildResult(variations));
       variations.clear();
       currentDepth = depth;
@@ -285,6 +294,7 @@ class EnginePool {
     }
 
     const chosenWorker = worker ?? this.workerFor(sessionId || fen, { interactive, preemptedWorker });
+    let complete = true;
     const runSearch = () => chosenWorker.run(async (w) => {
       w.send(`setoption name MultiPV value ${multipv}`);
       w.send(`position fen ${fen}`);
@@ -293,12 +303,14 @@ class EnginePool {
       if (searchMoves.length) goParts.push(`searchmoves ${searchMoves.join(' ')}`);
       w.send(goParts.join(' '));
 
-      return collectPositionAnalysis(w, fen, onDepth);
+      const result = await collectPositionAnalysis(w, fen, onDepth);
+      complete = !w.stoppedEarly;
+      return result;
     }, signal);
 
     // Time-capped searches are non-deterministic and may stop early; never persist them to cache.
     if (movetime) return runSearch();
-    return cachedResult(key, runSearch);
+    return cachedResult(key, runSearch, () => complete);
   }
 
   // Speculatively pre-analyzes the next 1-2 likely positions from the best PV into the cache while
@@ -372,6 +384,7 @@ class EnginePool {
   async analyzeAllMoves({ fen, moves, depth, signal, onDepth }) {
     if (!this.enabled) throw new Error('Stockfish is not available. Set STOCKFISH_BIN or build engine/Stockfish.');
     this.cancelPonder();
+    let complete = true;
     return cachedResult(`all:${fen}:${depth}`, () => this.acquire().run(async (w) => {
       w.send(`setoption name MultiPV value ${moves.length}`);
       w.send(`position fen ${fen}`);
@@ -381,7 +394,10 @@ class EnginePool {
       let completedDepth = 0;
       while (true) {
         const line = await w.waitFor(() => true, 8000);
-        if (line.startsWith('bestmove')) break;
+        if (line.startsWith('bestmove')) {
+          complete = !w.stoppedEarly;
+          break;
+        }
         const m = line.match(/^info depth (\d+) .*?multipv (\d+) .*?score (cp|mate) (-?\d+)( (?:lower|upper)bound)?.* pv (\S+)/);
         // Bound scores are provisional; keep each move's last exact score.
         if (!m || m[5]) continue;
@@ -392,8 +408,9 @@ class EnginePool {
           onDepth?.(lineDepth, rowsOf(latest));
         }
       }
+      if (!complete && latest.size === 0) throw new HttpError(503, 'The engine ran out of time.');
       return rowsOf(latest);
-    }, signal));
+    }, signal), () => complete);
   }
 
   async legalMoves(fen, signal) {
@@ -504,6 +521,25 @@ async function readJsonObject(req, signal) {
   return body;
 }
 
+// Plies of each line that are also sent in standard notation.
+const SAN_LINE_PLIES = 5;
+
+// Adds each line's move (`san`) and its first plies (`sanLine`) in standard notation. Done per
+// response, so cached engine results keep their plain UCI form.
+function withSan(result) {
+  const topMoves = result.topMoves.map((move) => {
+    const line = [];
+    try {
+      const game = new Chess(result.fen);
+      for (const uci of (move.pv || move.uci).split(' ').slice(0, SAN_LINE_PLIES)) {
+        line.push(game.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san);
+      }
+    } catch { /* Keep the plies converted so far; the UCI move is always sent too. */ }
+    return line.length ? { ...move, san: line[0], sanLine: line.join(' ') } : move;
+  });
+  return { ...result, topMoves };
+}
+
 async function analyzePositionRequest(req, res, signal) {
   if (!pool.enabled) return sendJson(res, 503, { error: 'Stockfish unavailable.' });
   const body = await readJsonObject(req, signal);
@@ -526,14 +562,14 @@ async function analyzePositionRequest(req, res, signal) {
   const search = (onDepth) => pool.analyzePosition({ ...options, signal, interactive, onDepth });
   const ponder = (result) => pool.schedulePonder({ ...options, topMoves: result.topMoves });
   if (body.stream === true) {
-    return streamPositionResult(res, depth, search, body.ponder === false ? null : ponder);
+    return streamPositionResult(res, depth, search, { format: withSan, afterFinal: body.ponder === false ? null : ponder });
   }
   const result = await search();
   if (body.ponder === true) ponder(result);
-  return sendJson(res, 200, result);
+  return sendJson(res, 200, withSan(result));
 }
 
-async function streamPositionResult(res, depth, search, afterFinal) {
+async function streamPositionResult(res, depth, search, { format = (result) => result, afterFinal = null } = {}) {
   res.writeHead(200, {
     ...SECURITY_HEADERS,
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -543,16 +579,16 @@ async function streamPositionResult(res, depth, search, afterFinal) {
   try {
     const result = await search((completed, partialResult) => {
       if (res.destroyed) return;
-      res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: partialResult })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'partial', depth: completed, targetDepth: depth, result: format(partialResult) })}\n\n`);
     });
     if (res.destroyed) return undefined;
-    res.write(`data: ${JSON.stringify({ type: 'final', result })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'final', result: format(result) })}\n\n`);
     res.end();
     afterFinal?.(result);
     return undefined;
   } catch (error) {
     if (res.destroyed) return undefined;
-    res.write(`data: ${JSON.stringify({ type: 'error', error: error.message || 'Engine error.' })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'error', error: error.message || 'Engine error.', status: error.statusCode || 500 })}\n\n`);
     return res.end();
   }
 }
@@ -606,9 +642,9 @@ async function playMoveRequest(req, res, signal) {
   const loseBy = requireInteger(body.loseBy, { name: 'loseBy', defaultValue: 30, min: 20, max: 80 });
   const fullmove = Number(fen.split(' ')[5]) || 1;
   const moveNumber = requireInteger(body.moveNumber, { name: 'moveNumber', defaultValue: fullmove, min: 1, max: 1000 });
-  const { topMoves } = await pool.analyzePosition({ fen, depth: 10, multipv: 10, signal });
+  const { topMoves, bestEvalCp } = await pool.analyzePosition({ fen, depth: 10, multipv: 10, signal });
   const choice = chooseLosingMove(topMoves, { moveNumber, loseBy });
-  return sendJson(res, 200, { fen, mode, uci: choice?.uci ?? null, evalCp: choice?.evalCp ?? 0 });
+  return sendJson(res, 200, { fen, mode, uci: choice?.uci ?? null, evalCp: choice?.evalCp ?? bestEvalCp });
 }
 
 // Sorts moves best first and labels each with its loss against the best one.
@@ -846,7 +882,6 @@ async function handleApi(req, res) {
 
 const publicFiles = new Map([
   ['/index.html', join(ROOT, 'index.html')],
-  ['/overlay.js', join(ROOT, 'overlay.js')],
   ['/src/main.js', join(ROOT, 'src', 'main.js')],
   ['/src/styles.css', join(ROOT, 'src', 'styles.css')],
   ['/src/game-import.js', join(ROOT, 'src', 'game-import.js')],
@@ -857,6 +892,21 @@ const publicFiles = new Map([
   ['/vendor/chessboard-1.0.0.min.js', join(ROOT, 'vendor', 'chessboard-1.0.0.min.js')],
   ['/vendor/chessboard-1.0.0.min.css', join(ROOT, 'vendor', 'chessboard-1.0.0.min.css')]
 ]);
+
+// The overlay is several ordered scripts, listed only in the extension manifest. The app page and
+// bookmarklets load them as one file.
+async function serveOverlay(res) {
+  try {
+    const { content_scripts: scripts } = JSON.parse(await readFile(join(ROOT, 'manifest.json'), 'utf8'));
+    const parts = await Promise.all(scripts.flatMap(({ js }) => js).map((file) => readFile(join(ROOT, file), 'utf8')));
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME.get('.js'), 'Cache-Control': 'no-cache' });
+    res.end(parts.join('\n'));
+  } catch (error) {
+    console.error('Error serving the overlay: %s', error.message);
+    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Overlay unavailable');
+  }
+}
 
 // ── Static File Server ──
 function serveStatic(req, res) {
@@ -875,6 +925,11 @@ function serveStatic(req, res) {
   if (decoded.includes('\0')) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Bad Request');
+    return;
+  }
+
+  if (decoded === '/overlay.js') {
+    void serveOverlay(res);
     return;
   }
 

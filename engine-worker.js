@@ -1,16 +1,22 @@
 import { spawn } from 'node:child_process';
 
 export class EngineWorker {
+  pending = 0;
+  session = null;
+  resetActiveDeadline = null;
+  // True when the current job's search was stopped just before its deadline, so its result is incomplete.
+  stoppedEarly = false;
+  wrapUpDue = false;
+
   // `setupCommands` (for example `setoption name Hash value 64`) are sent after `uci` on every (re)start.
-  constructor(binary, { timeoutMs = 15000, maxPending = 8, setupCommands = [] } = {}) {
+  constructor(binary, { timeoutMs = 15000, maxPending = 8, setupCommands = [], wrapUpMs = Math.min(1500, timeoutMs / 4) } = {}) {
     this.binary = binary;
     this.setupCommands = setupCommands;
     this.timeoutMs = timeoutMs;
     this.maxPending = maxPending;
-    this.pending = 0;
+    // This long before a job's deadline its search is asked to stop and report what it has.
+    this.wrapUpMs = wrapUpMs;
     this.queue = Promise.resolve();
-    this.session = null;
-    this.resetActiveDeadline = null;
   }
 
   // Refreshes the running job's deadline (e.g. when a user request adopts an in-flight ponder).
@@ -50,6 +56,8 @@ export class EngineWorker {
     if (!session || session.error) throw session?.error || new Error('Engine stopped');
     if (command.startsWith('go ') && !command.startsWith('go perft')) session.searching = true;
     session.proc.stdin.write(`${command}\n`);
+    // Engine startup or a preceding command may have consumed the search budget.
+    if (command.startsWith('go ') && this.wrapUpDue) this.finishSearch();
   }
 
   async waitFor(predicate, timeoutMs = 4000) {
@@ -68,6 +76,14 @@ export class EngineWorker {
         session.waiters.add(wake);
       });
     }
+  }
+
+  // Ends the running search but keeps its job: the engine answers `stop` with its best move so far.
+  finishSearch() {
+    const session = this.session;
+    if (!session?.searching || session.error || session.jobAbort) return;
+    this.stoppedEarly = true;
+    this.send('stop');
   }
 
   // Interrupts an active search with UCI `stop`, waits for `bestmove` so no search output can
@@ -115,6 +131,8 @@ export class EngineWorker {
       signal?.throwIfAborted();
       if (Date.now() >= deadline) throw Object.assign(new Error('Engine queue timeout'), { statusCode: 503 });
       let timer;
+      let wrapUpTimer;
+      this.stoppedEarly = false;
       const abort = () => {
         if (!this.session?.ready) {
           this.stop(signal.reason);
@@ -128,6 +146,12 @@ export class EngineWorker {
         if (!this.session || this.session.error) { this.stop(); this.start(); }
         const armTimer = (ms) => {
           clearTimeout(timer);
+          clearTimeout(wrapUpTimer);
+          this.wrapUpDue = false;
+          wrapUpTimer = setTimeout(() => {
+            this.wrapUpDue = true;
+            this.finishSearch();
+          }, Math.max(0, ms - this.wrapUpMs));
           timer = setTimeout(() => this.stop(new Error('Engine job deadline exceeded')), ms);
         };
         armTimer(deadline - Date.now());
@@ -144,6 +168,8 @@ export class EngineWorker {
         throw error;
       } finally {
         clearTimeout(timer);
+        clearTimeout(wrapUpTimer);
+        this.wrapUpDue = false;
         this.resetActiveDeadline = null;
         if (this.session) this.session.jobAbort = null;
         signal?.removeEventListener('abort', abort);

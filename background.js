@@ -1,3 +1,4 @@
+/* global chrome */
 const requests = new Map();
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
@@ -94,7 +95,7 @@ function relayPosition(message, key, sendResponse) {
     : { fen: message.payload?.fen, settings: engineSettings(message.payload?.settings) };
   fetchEngine(port, body, controller.signal, Boolean(play)).then(async (response) => {
     const data = await response.json();
-    sendResponse(response.ok ? { data } : { error: data.error || `HTTP ${response.status}` });
+    sendResponse(response.ok ? { data } : { error: data.error || `HTTP ${response.status}`, status: response.status });
   }).catch((err) => sendResponse({ error: err.message })).finally(() => {
     clearTimeout(timer);
     if (requests.get(key) === request) requests.delete(key);
@@ -105,7 +106,7 @@ function relayPosition(message, key, sendResponse) {
 async function relayStream(response, post) {
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(data.error || `HTTP ${response.status}`);
+    throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { status: response.status });
   }
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('text/event-stream') || !response.body) {
@@ -161,7 +162,7 @@ chrome.runtime.onConnect?.addListener((port) => {
     const controller = new AbortController();
     const request = { controller, requestId: message.requestId };
     const tag = message.requestId !== undefined ? { requestId: message.requestId } : {};
-    const timer = setTimeout(() => controller.abort(new Error('Analysis request timed out.')), 20000);
+    const timer = setTimeout(() => controller.abort(Object.assign(new Error('Analysis request timed out.'), { status: 504 })), 20000);
     activeControllers.add(controller);
 
     try {
@@ -174,7 +175,7 @@ chrome.runtime.onConnect?.addListener((port) => {
       await relayStream(response, (payload) => post({ type: 'chunk', ...tag, payload }));
     } catch (error) {
       if (!controller.signal.aborted || error?.message === 'Analysis request timed out.') {
-        post({ type: 'error', ...tag, error: error.message });
+        post({ type: 'error', ...tag, error: error.message, ...(error.status ? { status: error.status } : {}) });
       }
     } finally {
       clearTimeout(timer);
@@ -206,8 +207,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 
-// Runs in the page's MAIN world, where site objects such as chess.com's board element are visible.
-// Injected functions are serialised, so helpers must live inside this function.
+// Runs in the page’s MAIN world. Injected functions must contain their own helpers.
 function readFenFromPage() {
   const readChessComBoard = () => {
     try {
@@ -254,7 +254,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     try {
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', files: ['page-fen-bridge.js'] }).catch(() => {});
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['overlay.js'] });
-      await chrome.tabs.sendMessage(tab.id, { type: 'toggle-overlay' });
+      // The first injection starts Coach. Only subsequent clicks should toggle it.
     } catch (_injectionError) {
       // Chrome pages that disallow content scripts are handled by the HUD hint.
     }

@@ -1,131 +1,663 @@
 /**
  * PawnForge Coach Overlay.
  *
- * This file works as a Chrome content script and as a bookmarklet-style
- * script. It prefers a full FEN exposed by the page, then falls back to
- * reading visible chess pieces from a standard DOM board.
+ * Runs as a content script or directly on a page. It prefers a
+ * full FEN exposed by the page, then falls back to reading visible chess pieces from a
+ * standard DOM board.
  */
 (() => {
-  const root = globalThis;
-  const existingHud = document.getElementById('pawnforge-hud');
+  // ── Chess rules: FEN parsing, scores and move verdicts ──
 
-  if (root.__pawnforge_overlay_loaded) {
-    if (existingHud) {
-      existingHud.hidden = !existingHud.hidden;
-      existingHud.setAttribute('aria-hidden', String(existingHud.hidden));
-    }
-    return;
+  function isFenLike(value) {
+    if (typeof value !== 'string') return false;
+    const fields = value.trim().split(/\s+/);
+    if (fields.length !== 6 || !/^[wb]$/.test(fields[1])) return false;
+    const rows = fields[0].split('/');
+    if (rows.length !== 8) return false;
+    return rows.every((row) => {
+      let count = 0;
+      for (const token of row) {
+        if (/\d/.test(token)) count += Number(token);
+        else if (/[prnbqkPRNBQK]/.test(token)) count += 1;
+        else return false;
+      }
+      return count === 8;
+    });
   }
 
-  // A HUD without this world's flag belongs to an orphaned script (for example after the
-  // extension reloads); detaching it makes that instance shut itself down.
-  existingHud?.remove();
-  document.getElementById('pawnforge-style')?.remove();
-  document.querySelectorAll('[data-pawnforge-pointer]').forEach((element) => element.remove());
+  function normaliseFen(value) {
+    if (!isFenLike(value)) return null;
+    const fields = value.trim().split(/\s+/);
+    return fields.join(' ');
+  }
 
-  root.__pawnforge_overlay_loaded = true;
+  function opposite(color) {
+    return color === 'w' ? 'b' : 'w';
+  }
 
-  const DEFAULT_ENDPOINT = 'http://127.0.0.1:4173/api/analyze/position';
-  const isExtension = Boolean(root.chrome?.runtime?.id);
-  // Reloading or updating the extension orphans this script; its runtime id then disappears.
-  const extensionContextAlive = () => {
-    try { return Boolean(root.chrome?.runtime?.id); } catch (_error) { return false; }
-  };
-  const extensionRuntime = isExtension ? root.chrome.runtime : null;
-  const extensionStorage = isExtension ? root.chrome.storage?.local : null;
+  // Engine scores are from the side to move; show them from White's view like the sites' eval bars.
+  function whiteView(value, sideToMove) {
+    const score = Number(value);
+    return sideToMove === 'b' ? -score : score;
+  }
 
-  let active = true;
-  let endpoint = DEFAULT_ENDPOINT;
-  let sideMode = 'auto';
-  // Board placement a manual side choice was made for; the side to move changes after every move.
-  let manualSidePlacement = null;
-  // Engine search depth; higher is stronger but slower.
-  const DEPTH_CHOICES = [8, 12, 16, 20];
-  let depth = DEPTH_CHOICES[0];
-  // Candidate lines requested per position (1, 3, or 5).
-  const MULTI_PV_CHOICES = new Set([1, 3, 5]);
-  let multiPv = 5;
-  // Optional time cap in ms (0 = depth-only).
-  const MOVETIME_CHOICES = new Set([0, 150, 300, 500, 1000]);
-  let movetime = 0;
-  let multiArrows = false;
-  let onlyMyTurn = false;
+  function formatEvaluation(value) {
+    const score = Number(value);
+    if (!Number.isFinite(score)) return 'engine';
+    // The server encodes mate in N as ±(100000 - N) from the mover's view.
+    if (Math.abs(score) >= 99000) return `${score > 0 ? '' : '-'}#${100000 - Math.abs(score) || ''}`;
+    const formatted = (score / 100).toFixed(2);
+    return score >= 0 ? `+${formatted}` : formatted;
+  }
+
+  // Mirrors classify() and LOSS_CLAMP_CP in chess-analysis.js so overlay verdicts match game review.
+  const LOSS_CLAMP_CP = 1000;
+
+  function classifyLoss(deltaCp) {
+    if (deltaCp <= 20) return { key: 'best', label: 'Best' };
+    if (deltaCp <= 60) return { key: 'good', label: 'Good' };
+    if (deltaCp <= 150) return { key: 'inaccuracy', label: 'Inaccuracy' };
+    if (deltaCp <= 300) return { key: 'mistake', label: 'Mistake' };
+    return { key: 'blunder', label: 'Blunder' };
+  }
+
+  function clampEval(cp) {
+    return Math.max(-LOSS_CLAMP_CP, Math.min(LOSS_CLAMP_CP, cp));
+  }
+
+  // Squares as numbers: files count from 0 (a) to 7 (h).
+  function fileIndexOf(square) {
+    return square.codePointAt(0) - 97;
+  }
+
+  function squareName(fileIndex, rank) {
+    return `${String.fromCodePoint(97 + fileIndex)}${rank}`;
+  }
+
+  function placementSquares(placement) {
+    const squares = new Map();
+    placement.split('/').forEach((row, rowIndex) => {
+      let file = 0;
+      for (const token of row) {
+        if (/\d/.test(token)) file += Number(token);
+        else squares.set(squareName(file++, 8 - rowIndex), token);
+      }
+    });
+    return squares;
+  }
+
+  function pieceColor(piece) {
+    if (!piece) return null;
+    return piece === piece.toUpperCase() ? 'w' : 'b';
+  }
+
+  // Which squares the mover's pieces left and reached between two positions, and how many opposing
+  // pieces vanished from squares nobody reached (en passant). Null when an opposing piece appeared.
+  function boardChanges(before, after, mover) {
+    const vacated = [];
+    const arrived = [];
+    let capturedElsewhere = 0;
+    for (const square of new Set([...before.keys(), ...after.keys()])) {
+      const was = before.get(square);
+      const now = after.get(square);
+      if (was === now) continue;
+      const moverArrived = pieceColor(now) === mover;
+      if (now && !moverArrived) return null;
+      if (moverArrived) arrived.push(square);
+      if (pieceColor(was) === mover) vacated.push(square);
+      else if (!moverArrived) capturedElsewhere += 1;
+    }
+    return { vacated, arrived, capturedElsewhere };
+  }
+
+  // One piece went from `from` to `to`: a normal move, an en passant capture, or a promotion.
+  function singlePieceMove(from, to, moved, landed, capturedElsewhere) {
+    const isPawn = moved.toLowerCase() === 'p';
+    if (moved === landed) return capturedElsewhere && !isPawn ? null : `${from}${to}`;
+    const promotes = isPawn && /[18]$/.test(to) && !capturedElsewhere;
+    return promotes ? `${from}${to}${landed.toLowerCase()}` : null;
+  }
+
+  // Two pieces moved at once: castling, written as the king's move.
+  function castlingMove(vacated, arrived, before, after) {
+    const holds = (squares, piece) => (square) => squares.get(square)?.toLowerCase() === piece;
+    const kingFrom = vacated.find(holds(before, 'k'));
+    const kingTo = arrived.find(holds(after, 'k'));
+    return kingFrom && kingTo && vacated.some(holds(before, 'r')) ? `${kingFrom}${kingTo}` : null;
+  }
+
+  // Returns the UCI move that turns `beforeFen` into `afterFen`, or null when the two positions
+  // are not exactly one move apart (history navigation, a skipped ply, or a misread board).
+  function inferPlayedMove(beforeFen, afterFen) {
+    const [beforePlacement, mover] = beforeFen.split(' ');
+    const [afterPlacement, nextSide] = afterFen.split(' ');
+    if (nextSide !== opposite(mover)) return null;
+    const before = placementSquares(beforePlacement);
+    const after = placementSquares(afterPlacement);
+    const changes = boardChanges(before, after, mover);
+    if (!changes || changes.capturedElsewhere > 1) return null;
+    const { vacated, arrived, capturedElsewhere } = changes;
+    if (vacated.length === 1 && arrived.length === 1) {
+      return singlePieceMove(vacated[0], arrived[0], before.get(vacated[0]), after.get(arrived[0]), capturedElsewhere);
+    }
+    if (vacated.length === 2 && arrived.length === 2 && !capturedElsewhere) {
+      return castlingMove(vacated, arrived, before, after);
+    }
+    return null;
+  }
+
+  // Scores the move that led to `snapshot` against the best move found in the previous position.
+  // Without `data` (the new position's analysis) only a move the previous search listed can be judged.
+  function judgePlayedMove(previous, snapshot, data = null) {
+    if (!previous || !snapshot?.fen) return null;
+    const uci = inferPlayedMove(previous.fen, snapshot.fen);
+    const best = previous.topMoves[0];
+    if (!uci || !Number.isFinite(Number(best?.evalCp))) return null;
+    const listed = previous.topMoves.find((move) => move.uci === uci);
+    let playedCp = Number(listed?.evalCp);
+    if (!listed) {
+      if (!data) return null;
+      // Evals are from the side to move, so the reply's best score negated is the mover's score.
+      const reply = Number(data.topMoves?.[0]?.evalCp ?? data.bestEvalCp);
+      if (!Number.isFinite(reply)) return null;
+      playedCp = -reply;
+    }
+    const bestCp = Number(best.evalCp);
+    const deltaCp = Math.max(0, clampEval(bestCp) - clampEval(playedCp));
+    const category = uci === best.uci ? classifyLoss(0) : classifyLoss(deltaCp);
+    return { uci, played: listed ?? { uci }, mover: previous.fen.split(' ')[1], category, best, bestCp, playedCp };
+  }
+
+  function pieceNameAt(fen, square) {
+    const rows = String(fen || '').split(' ')[0].split('/');
+    const rank = Number(square?.[1]);
+    const file = square ? fileIndexOf(square) : -1;
+    const row = rows[8 - rank];
+    if (!row || !Number.isInteger(file) || file < 0 || file > 7) return 'piece';
+    let fileIndex = 0;
+    for (const token of row) {
+      if (/\d/.test(token)) {
+        fileIndex += Number(token);
+      } else {
+        if (fileIndex === file) {
+          const names = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
+          return names[token.toLowerCase()] || 'piece';
+        }
+        fileIndex += 1;
+      }
+    }
+    return 'piece';
+  }
+
+  function formatUciMove(uci, separator = ' ➜ ') {
+    const from = uci.slice(0, 2).toUpperCase();
+    const to = uci.slice(2, 4).toUpperCase();
+    const promotion = uci.length > 4 ? `=${uci[4].toUpperCase()}` : '';
+    return `${from}${separator}${to}${promotion}`;
+  }
+
+  // Standard notation when the server sent it, otherwise the from and to squares.
+  function moveLabel(move, separator) {
+    return formatUciMove(move.uci, separator);
+  }
+
+  // What an analysis without any legal move means. The engine scores being mated as mate in 0.
+  function describeGameOver(evalCp) {
+    return Number(evalCp) <= -99000 ? 'Checkmate. The game is over.' : 'Stalemate. The game is a draw.';
+  }
+
   // "Weaker moves" suggests a line that gives up this much (centipawns) against the best move:
   // an inaccuracy, never a mistake or blunder.
   const WEAKER_MIN_LOSS_CP = 40;
   const WEAKER_MAX_LOSS_CP = 150;
-  // Bot-game modes: play at a rated strength, or lose believably around a chosen move.
-  // They are offered only while the opponent is a computer (see isBotGame).
-  const BOT_MODES = ['coach', 'elo:1320', 'elo:1600', 'elo:1900', 'elo:2200', 'elo:2500', 'lose:25', 'lose:30', 'lose:40', 'lose:50'];
-  let botMode = 'coach';
-  let botGameDetected = false;
-  let minimized = false;
-  let lastPositionKey = '';
-  let manualFen = null;
-  let failedAnalysis = null;
-  let selectedMove = null;
-  let hudPosition = null;
-  let hudSizeObserver = null;
-  let activeCandidates = [];
-  let currentSnapshot = null;
-  let pointerMove = null;
-  let analysisRequest = 0;
-  let analysisController = null;
-  let analysisInFlight = false;
-  let observedPositionKey = '';
-  let observedPositionAt = 0;
-  let pageFenPromise = null;
-  let pendingAnalysis = null;
-  const instanceId = crypto.getRandomValues(new Uint32Array(4)).join('-');
-  let pollTimer = 0;
-  let boardSizeObserver = null;
-  let boardObserver = null;
-  let boardObserveTarget = null;
-  let cachedBoardElement = null;
-  let boardSettleTimer = 0;
-  let stabilityTimer = 0;
-  let boardVersion = 0;
-  let lastCheckedBoardVersion = -1;
-  let lastPositionReadAt = 0;
-  let viewportRaf = 0;
-  let pointerElements = [];
-  // Persistent streaming port reused across requests in this tab.
-  let streamPort = null;
-  const streamHandlers = new Map();
-  // Client-side LRU cache for instant back/forward navigation.
-  const POSITION_CACHE_MAX = 150;
-  const positionCache = new Map();
-  // The last analysed position, kept so the next one can be judged as the move that followed it.
-  let previousAnalysis = null;
-  let verdictMarker = null;
-  // Piece move scores: when a piece is selected, every legal move it has is scored on the board.
-  const PIECE_SCORE_FORMATS = ['mover', 'white', 'loss'];
-  // Off until the user turns it on, which shows the fair-play notice.
-  let pieceScoresEnabled = false;
-  let pieceScoreFormat = 'mover';
-  // { fen, square, board, moves } for the selected piece; moves is null while the engine works.
-  let pieceScores = null;
-  let pieceMarkers = [];
-  let pieceRequest = 0;
-  let pieceController = null;
-  // Reuse scores while the player explores pieces in the same position and engine settings.
-  let pieceCacheContext = '';
-  const pieceMoveCache = new Map();
 
-  // Page FENs can refresh immediately. DOM pieces need time to settle. Polling is a
-  // lightweight fallback for non-DOM FEN changes and extension-context health checks.
-  const POLL_INTERVAL_MS = 250;
-  const BOARD_SETTLE_MS = 35;
-  const IDLE_POSITION_READ_MS = 750;
+  // The line "Suggest weaker moves" recommends: the biggest loss within the inaccuracy band,
+  // else the closest weaker line under the cap, else the best line when every alternative is worse.
+  function weakerCandidateIndex(candidates) {
+    const bestCp = clampEval(Number(candidates[0]?.evalCp));
+    if (!Number.isFinite(bestCp)) return 0;
+    let chosen = 0;
+    let chosenLoss = -1;
+    candidates.forEach((candidate, index) => {
+      const loss = bestCp - clampEval(Number(candidate?.evalCp));
+      if (index === 0 || !Number.isFinite(loss) || loss > WEAKER_MAX_LOSS_CP) return;
+      const inBand = loss >= WEAKER_MIN_LOSS_CP;
+      const chosenInBand = chosenLoss >= WEAKER_MIN_LOSS_CP;
+      if ((inBand && (!chosenInBand || loss > chosenLoss)) || (!inBand && !chosenInBand && loss > chosenLoss)) {
+        chosen = index;
+        chosenLoss = loss;
+      }
+    });
+    return chosen;
+  }
+
+  // One entry per destination square; promotions reach a square several ways, so keep the best.
+  function bestMovePerTarget(moves) {
+    const byTarget = new Map();
+    for (const move of moves) {
+      const cp = Number(move.evalCp);
+      if (typeof move.uci !== 'string' || !Number.isFinite(cp)) continue;
+      const target = move.uci.slice(2, 4);
+      if (!byTarget.has(target) || cp > byTarget.get(target).cp) byTarget.set(target, { uci: move.uci, target, cp });
+    }
+    return [...byTarget.values()];
+  }
+
+  // ── Board: finding it, reading its pieces and side to move ──
+
+  // A site can add a bigger board after the first one was found, so the page is searched again
+  // this often even while the known board is still usable.
+  const BOARD_RESCAN_MS = 1000;
+  let cachedBoardElement = null;
+  let lastBoardScanAt = 0;
+  // The last square each piece was read on, for pieces the user is now dragging.
+  const restingSquares = new WeakMap();
+
   // Board piece elements; lichess's drag "ghost" copy of a piece is not on the board.
   const PIECE_SELECTOR = '.piece:not(.ghost), piece:not(.ghost), [data-piece]:not(.ghost), [data-color][data-type]:not(.ghost), .ct-board-squares > .ct-pieceClass';
-  const POSITION_STABILITY_MS = 80;
-  const INITIAL_RETRY_MS = 1000;
-  const MAX_RETRY_MS = 8000;
 
-  const style = document.createElement('style');
-  style.id = 'pawnforge-style';
-  style.textContent = `
+  function classText(element) {
+    if (!element) return '';
+    const value = element.getAttribute?.('class');
+    return typeof value === 'string' ? value.toLowerCase() : '';
+  }
+
+  function median(values) {
+    const sorted = values.toSorted((a, b) => a - b);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted.at(middle) : (sorted.at(middle - 1) + sorted.at(middle)) / 2;
+  }
+
+  // The board element's box minus its border and padding: some themes draw the squares inset.
+  function contentRect(element) {
+    const rect = element.getBoundingClientRect();
+    const computed = window.getComputedStyle?.(element);
+    if (!computed || !element.offsetWidth || !element.offsetHeight) return rect;
+    const scaleX = rect.width / element.offsetWidth;
+    const scaleY = rect.height / element.offsetHeight;
+    const px = (name) => Number.parseFloat(computed.getPropertyValue(name)) || 0;
+    const left = rect.left + (px('border-left-width') + px('padding-left')) * scaleX;
+    const right = rect.right - (px('border-right-width') + px('padding-right')) * scaleX;
+    const top = rect.top + (px('border-top-width') + px('padding-top')) * scaleY;
+    const bottom = rect.bottom - (px('border-bottom-width') + px('padding-bottom')) * scaleY;
+    if (right - left < 8 || bottom - top < 8) return rect;
+    return { left, top, right, bottom, width: right - left, height: bottom - top, x: left, y: top };
+  }
+
+  // Where pieces name their own square (chess.com: square-<file><rank>), their rendered positions
+  // give the real grid and which way it faces, whatever box the site wraps around the squares
+  // (a board element larger than its squares put every highlight off its square).
+  function gridFromPieces(board, outer) {
+    const items = [];
+    for (const element of board.querySelectorAll('[class*="square-"], [data-square]')) {
+      if (element.closest?.('#pawnforge-hud')) continue;
+      const square = explicitSquare(element);
+      if (!square) continue;
+      const rect = element.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4 || rect.width > outer.width / 4 || rect.height > outer.height / 4) continue;
+      items.push({ square, rect });
+    }
+    if (items.length < 2) return null;
+    const width = median(items.map((item) => item.rect.width));
+    const height = median(items.map((item) => item.rect.height));
+    const fits = ['white', 'black'].map((orientation) => {
+      const origins = items.map(({ square, rect }) => {
+        const fileIndex = fileIndexOf(square);
+        const rank = Number(square[1]);
+        const xIndex = orientation === 'black' ? 7 - fileIndex : fileIndex;
+        const yIndex = orientation === 'black' ? rank - 1 : 8 - rank;
+        return { x: rect.left - xIndex * width, y: rect.top - yIndex * height };
+      });
+      const left = median(origins.map((origin) => origin.x));
+      const top = median(origins.map((origin) => origin.y));
+      const inliers = origins.filter((origin) => Math.abs(origin.x - left) < width * 0.25 && Math.abs(origin.y - top) < height * 0.25).length;
+      return { orientation, left, top, inliers };
+    });
+    const [best, other] = fits.toSorted((a, b) => b.inliers - a.inliers);
+    if (best.inliers < 2 || best.inliers === other.inliers || best.inliers < items.length / 2) return null;
+    const rect = { left: best.left, top: best.top, width: width * 8, height: height * 8, x: best.left, y: best.top, right: best.left + width * 8, bottom: best.top + height * 8 };
+    // The grid must lie on the board element; anything else means the pieces are not its squares.
+    const tolerance = Math.max(width, height) * 0.5;
+    if (rect.left < outer.left - tolerance || rect.top < outer.top - tolerance || rect.right > outer.right + tolerance || rect.bottom > outer.bottom + tolerance) return null;
+    return { rect, orientation: best.orientation };
+  }
+
+  // The squares' rectangle on screen and the side the board is seen from.
+  function boardGeometry(element) {
+    const outer = element.getBoundingClientRect();
+    const grid = gridFromPieces(element, outer);
+    if (grid) return grid;
+    return { rect: contentRect(element), orientation: boardOrientation(element) };
+  }
+
+  function boardModelFor(element) {
+    return { element, ...boardGeometry(element) };
+  }
+
+  function boardOrientation(board) {
+    const flipped = board?.closest('.ct-board-squares')?.closest('chess-board')?.getAttribute('flipped');
+    if (flipped && flipped !== 'false') return 'black';
+    const elements = [board, board?.parentElement, board?.parentElement?.parentElement];
+    const attributes = elements.flatMap((element) => [
+      element?.getAttribute?.('data-orientation') || '',
+      element?.getAttribute?.('data-side') || '',
+      element?.getAttribute?.('data-flipped') || '',
+      classText(element)
+    ]).join(' ');
+    const explicitlyFlipped = elements.some((element) => element?.getAttribute?.('data-flipped') === 'true'
+      || element?.getAttribute?.('data-orientation') === 'black');
+    return explicitlyFlipped || /orientation[-_ ]?black|flipped|\bblack[-_ ]?bottom\b/.test(attributes) ? 'black' : 'white';
+  }
+
+  function isSquareBoard(rect) {
+    return rect && rect.width >= 160 && rect.height >= 160 && rect.width / rect.height > 0.72 && rect.width / rect.height < 1.38;
+  }
+
+  function cachedBoardModel() {
+    if (Date.now() - lastBoardScanAt >= BOARD_RESCAN_MS) return null;
+    if (cachedBoardElement?.isConnected && !cachedBoardElement.closest?.('#pawnforge-hud')) {
+      const rect = cachedBoardElement.getBoundingClientRect();
+      if (isSquareBoard(rect)) {
+        const pieceCount = cachedBoardElement.querySelectorAll(PIECE_SELECTOR).length;
+        if (pieceCount > 0 || cachedBoardElement.matches('wc-chess-board, chess-board, cg-board, .cg-board, .ct-board-squares')) {
+          return { ...boardModelFor(cachedBoardElement), area: rect.width * rect.height, pieceCount };
+        }
+      }
+      cachedBoardElement = null;
+    }
+    return null;
+  }
+
+  function findBoardModel() {
+    const cached = cachedBoardModel();
+    if (cached) return cached;
+    lastBoardScanAt = Date.now();
+    const selectors = [
+      'wc-chess-board',
+      'chess-board',
+      'cg-board',
+      '.cg-board',
+      '.ct-board-squares',
+      '[data-board]',
+      '[role="grid"]',
+      '[class*="chessboard" i]',
+      '[class*="chess-board" i]',
+      '[class*="board" i]'
+    ];
+    const candidates = [];
+    const seen = new Set();
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (seen.has(element) || element.id === 'pawnforge-hud' || element.closest?.('#pawnforge-hud')) continue;
+        seen.add(element);
+        const rect = element.getBoundingClientRect();
+        if (isSquareBoard(rect)) candidates.push({ element, rect, area: rect.width * rect.height });
+      }
+    }
+    const scored = candidates.map((candidate) => ({
+      ...candidate,
+      pieceCount: candidate.element.querySelectorAll(PIECE_SELECTOR).length
+    }));
+    // A wrapper around a board holds the same pieces; keep the innermost element so the board's own
+    // orientation markers (lichess: cg-wrap.orientation-black around cg-board) apply.
+    const innermost = scored.filter((outer) => !scored.some((inner) => (
+      inner !== outer && outer.element.contains(inner.element) && inner.pieceCount > 0
+    )));
+    // Prefer the main board's size over piece count: an endgame must not lose to a mini game.
+    const withPieces = innermost.filter((candidate) => candidate.pieceCount > 0);
+    const selected = (withPieces.length ? withPieces : innermost)
+      .toSorted((a, b) => b.area - a.area || b.pieceCount - a.pieceCount)[0];
+    cachedBoardElement = selected?.element ?? null;
+    return selected ? { ...selected, ...boardGeometry(selected.element) } : null;
+  }
+
+  function pieceToken(element) {
+    const text = [
+      element.getAttribute?.('data-piece'),
+      element.getAttribute?.('data-color'),
+      element.getAttribute?.('data-type'),
+      classText(element)
+    ].filter(Boolean).join(' ').toLowerCase()
+      .replace(/\bct-piece-(white|black)(?=pawn|knight|bishop|rook|queen|king)/, '$1 ');
+    const compact = /(?:^|\s)([wb])([pnbrqk])(?:\s|$)/.exec(text);
+    if (compact) return compact[1] === 'w' ? compact[2].toUpperCase() : compact[2];
+    const type = /\b(pawn|knight|bishop|rook|queen|king)\b/.exec(text);
+    if (!type) return null;
+    const pieceByName = { pawn: 'P', knight: 'N', bishop: 'B', rook: 'R', queen: 'Q', king: 'K' };
+    const symbol = pieceByName[type[1]];
+    if (/\bblack\b|\bdark\b/.test(text)) return symbol.toLowerCase();
+    return /\bwhite\b|\blight\b/.test(text) ? symbol : null;
+  }
+
+  function squareFromPoint(rect, x, y, orientation) {
+    const xIndex = Math.max(0, Math.min(7, Math.floor(((x - rect.left) / rect.width) * 8)));
+    const yIndex = Math.max(0, Math.min(7, Math.floor(((y - rect.top) / rect.height) * 8)));
+    const fileIndex = orientation === 'black' ? 7 - xIndex : xIndex;
+    const rank = orientation === 'black' ? yIndex + 1 : 8 - yIndex;
+    return squareName(fileIndex, rank);
+  }
+
+  function explicitSquare(element) {
+    const dataSquare = element.getAttribute?.('data-square') || element.getAttribute?.('data-position');
+    if (/^[a-h][1-8]$/.test(dataSquare || '')) return dataSquare.toLowerCase();
+    const match = /(?:^|\s)square-([1-8])([1-8])(?:\s|$)/.exec(classText(element));
+    if (!match) return null;
+    return squareName(Number(match[1]) - 1, match[2]);
+  }
+
+  // A bare "white" in an aria-label may name the player, so there it must come with "turn" or "move".
+  function sideFromAttribute(attribute, value) {
+    if (value === 'w' || value === 'b') return value;
+    if (attribute !== 'aria-label' && value === 'white') return 'w';
+    if (attribute !== 'aria-label' && value === 'black') return 'b';
+    if (!/turn|move|side/.test(value)) return null;
+    if (/\bwhite\b/.test(value)) return 'w';
+    return /\bblack\b/.test(value) ? 'b' : null;
+  }
+
+  function sideFromClasses(classes) {
+    if (/turn[-_ ]?white|white[-_ ]?to[-_ ]?move|white[-_ ]?turn/.test(classes)) return 'w';
+    return /turn[-_ ]?black|black[-_ ]?to[-_ ]?move|black[-_ ]?turn/.test(classes) ? 'b' : null;
+  }
+
+  function sideFromElement(element) {
+    for (const attribute of ['data-turn', 'data-side-to-move', 'aria-label']) {
+      const side = sideFromAttribute(attribute, (element.getAttribute(attribute) || '').toLowerCase());
+      if (side) return side;
+    }
+    return sideFromClasses(classText(element));
+  }
+
+  function sideFromDom(board) {
+    const elements = [board?.element, board?.element?.parentElement, board?.element?.parentElement?.parentElement];
+    for (const element of elements) {
+      const side = element ? sideFromElement(element) : null;
+      if (side) return side;
+    }
+    return null;
+  }
+
+  // The one or two plies of a numbered move-list row such as "7. h4 h6", or null for other text.
+  function moveRowPlies(value) {
+    const text = String(value || '').replace(/\s+/g, ' ').trim();
+    const number = /^\d+\./.exec(text);
+    if (!number) return null;
+    const plies = text.slice(number[0].length).split(' ').filter(Boolean);
+    return plies.length === 1 || plies.length === 2 ? plies : null;
+  }
+
+  // The highlighted ply in a site's move list is the move that produced the shown position.
+  function sideFromSelectedPly() {
+    // chess.com: <div class="node white-move selected"> (the highlight may sit on a child span).
+    for (const element of document.querySelectorAll('.node.selected, .node .selected, [data-node].selected')) {
+      const node = element.closest('.node, [data-node]');
+      const classes = classText(node);
+      if (/\bwhite-move\b|\bwhite\b/.test(classes)) return 'b';
+      if (/\bblack-move\b|\bblack\b/.test(classes)) return 'w';
+    }
+    // lichess: <l4x><i5z>7</i5z><kwdb class="a1t">h4</kwdb>..., analysis: <index>7.</index><move class="active">.
+    const active = document.querySelector('l4x kwdb.a1t, .tview2 move.active');
+    const previous = active?.previousElementSibling;
+    if (previous) {
+      const tag = previous.tagName.toLowerCase();
+      if (tag === 'i5z') return 'b';
+      if (tag === 'kwdb' || tag === 'move') return 'w';
+      if (tag === 'index') return /\.\.\.\s*$/.test(previous.textContent) ? 'w' : 'b';
+    }
+    return null;
+  }
+
+  // Sites highlight the last move's squares; the piece now on them belongs to the side that just moved.
+  function sideFromLastMoveHighlight(board, squares) {
+    const colors = new Set();
+    for (const element of board.element.querySelectorAll('.last-move, .highlight, [class*="last-move" i]')) {
+      let square = explicitSquare(element);
+      if (!square) {
+        const rect = element.getBoundingClientRect();
+        if (rect.width < 4 || rect.height < 4) continue;
+        square = squareFromPoint(board.rect, rect.left + rect.width / 2, rect.top + rect.height / 2, board.orientation);
+      }
+      const piece = squares.get(square);
+      if (piece) colors.add(piece === piece.toUpperCase() ? 'w' : 'b');
+    }
+    // A user-selected square can carry the same class; conflicting colours mean no answer.
+    return colors.size === 1 ? opposite([...colors][0]) : null;
+  }
+
+  function sideFromMoveListText() {
+    const containers = [...document.querySelectorAll('l4x, .moves, .move-list, .tview2, [class*="move-list" i], [class*="moves" i]')];
+    const scope = containers.length ? containers.flatMap((container) => [...container.querySelectorAll('*')]) : [...document.querySelectorAll('body *')];
+    const rows = [];
+    for (const element of scope) {
+      const row = moveRowPlies(element.textContent);
+      if (row) rows.push(row);
+    }
+    const lastRow = rows.at(-1);
+    if (!lastRow) return null;
+    return lastRow.length === 2 ? 'w' : 'b';
+  }
+
+  // A dragged piece still stands on the square it was lifted from: the move is not played yet.
+  // Chessground marks that square with a "ghost" copy of the piece.
+  function draggedPieceSquare(element, board) {
+    const ghost = board.element.parentElement?.querySelector('.ghost');
+    if (ghost && window.getComputedStyle(ghost).visibility !== 'hidden') {
+      const rect = ghost.getBoundingClientRect();
+      if (rect.width > 2 && rect.height > 2) {
+        return squareFromPoint(board.rect, rect.left + rect.width / 2, rect.top + rect.height / 2, board.orientation);
+      }
+    }
+    return restingSquares.get(element) ?? null;
+  }
+
+  function isVisiblePiece(element) {
+    const { display, visibility, opacity } = window.getComputedStyle(element);
+    return display !== 'none' && visibility !== 'hidden' && Number(opacity || 1) > 0.05;
+  }
+
+  function overlaps(rect, area) {
+    return rect.width > 2 && rect.height > 2 && rect.right > area.left && rect.left < area.right && rect.bottom > area.top && rect.top < area.bottom;
+  }
+
+  // One piece element as { piece, square } when it names its square, or { piece, rect, element } when
+  // only its position on screen tells. Null when it is not a visible piece on the board.
+  function readPiece(element, board) {
+    const piece = pieceToken(element);
+    if (!piece || !isVisiblePiece(element)) return null;
+    const square = explicitSquare(element)
+      ?? (element.classList.contains('dragging') ? draggedPieceSquare(element, board) : null);
+    if (square) return { piece, square };
+    const rect = element.getBoundingClientRect();
+    return overlaps(rect, board.rect) ? { piece, rect, element } : null;
+  }
+
+  // Every piece on the board by square, or null when there are too few to be a position.
+  function readPieces(board) {
+    // One query per kind of markup, in order: when two pieces share a square, the later kind wins.
+    const elements = new Set(PIECE_SELECTOR.split(', ').flatMap((selector) => [...board.element.querySelectorAll(selector)]));
+    const pieces = [...elements].map((element) => readPiece(element, board)).filter(Boolean);
+    if (pieces.length < 2) return null;
+    const explicitPieces = pieces.filter((item) => item.square);
+    const squares = new Map();
+    for (const { piece, square: named, rect, element } of explicitPieces.length >= 2 ? explicitPieces : pieces) {
+      const square = named ?? squareFromPoint(board.rect, rect.left + rect.width / 2, rect.top + rect.height / 2, board.orientation);
+      squares.set(square, piece);
+      if (element) restingSquares.set(element, square);
+    }
+    return squares;
+  }
+
+  // The FEN piece placement field for pieces by square.
+  function placementOf(squares) {
+    const files = [0, 1, 2, 3, 4, 5, 6, 7];
+    return [8, 7, 6, 5, 4, 3, 2, 1].map((rank) => files
+      .map((file) => squares.get(squareName(file, rank)) ?? '1').join('')
+      .replace(/1+/g, (empty) => String(empty.length))).join('/');
+  }
+
+  // Animations and duplicate elements can briefly show a set of pieces no game can have.
+  function isPlausiblePosition(squares) {
+    const pieces = [...squares.values()];
+    const count = (wanted) => pieces.filter((piece) => piece === wanted).length;
+    return pieces.length <= 32 && count('K') === 1 && count('k') === 1 && count('P') <= 8 && count('p') <= 8;
+  }
+
+  // `manualSideFor(placement)` returns the side the user chose for this position, if any.
+  function readDomPosition(manualSideFor) {
+    const board = findBoardModel();
+    const squares = board && readPieces(board);
+    if (!squares) return null;
+    if (!isPlausiblePosition(squares)) return { board, unstable: true };
+    const placement = placementOf(squares);
+    const detectors = [
+      [() => manualSideFor(placement), 'chosen manually'],
+      [() => sideFromDom(board), 'board attributes'],
+      [() => sideFromChessTempo(board), 'turn marker'],
+      [sideFromSelectedPly, 'move list'],
+      [() => sideFromLastMoveHighlight(board, squares), 'last-move highlight'],
+      [sideFromRunningClock, 'running clock'],
+      [sideFromMoveListText, 'move list']
+    ];
+    for (const [detect, sideSource] of detectors) {
+      const side = detect();
+      if (side) return { fen: `${placement} ${side} - - 0 1`, board, source: 'approximate visible board', approximate: true, sideSource };
+    }
+    return { board, sideUnknown: true };
+  }
+
+  function sideFromChessTempo(board) {
+    const holder = board.element.closest('.ct-board-inner-holder');
+    const marker = holder?.querySelector(':scope > .ct-board-to-move-marker');
+    if (marker?.classList.contains('ct-board-to-move-marker-white')) return 'w';
+    if (marker?.classList.contains('ct-board-to-move-marker-black')) return 'b';
+    return null;
+  }
+
+  // lichess (live games): the running clock belongs to the side to move.
+  function sideFromRunningClock() {
+    const classes = classText(document.querySelector('.rclock.running'));
+    if (/\brclock-white\b/.test(classes)) return 'w';
+    if (/\brclock-black\b/.test(classes)) return 'b';
+    return null;
+  }
+
+  function squareRect(board, square) {
+    if (!board || !/^[a-h][1-8]$/.test(square)) return null;
+    const fileIndex = fileIndexOf(square);
+    const rank = Number(square[1]);
+    const xIndex = board.orientation === 'black' ? 7 - fileIndex : fileIndex;
+    const yIndex = board.orientation === 'black' ? rank - 1 : 8 - rank;
+    return {
+      left: board.rect.left + (xIndex * board.rect.width) / 8,
+      top: board.rect.top + (yIndex * board.rect.height) / 8,
+      width: board.rect.width / 8,
+      height: board.rect.height / 8
+    };
+  }
+
+  // ── Panel markup and styles, and shapes drawn on the board ──
+
+  const STYLES = `
     #pawnforge-hud {
       position: fixed;
       right: 16px;
@@ -400,17 +932,18 @@
       from { transform: scale(0.96); opacity: 0.78; }
       to { transform: scale(1.04); opacity: 1; }
     }
+    .pawnforge-toggle input:focus-visible + .pawnforge-slider { outline: 2px solid #86efac; outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) {
+      .pawnforge-pointer-origin { animation: none; }
+      #pawnforge-hud, #pawnforge-hud * { transition: none !important; }
+    }
     @media (max-width: 540px) {
       #pawnforge-hud { right: 12px; bottom: 12px; }
     }
   `;
-  (document.head || document.documentElement).appendChild(style);
 
-  const hud = document.createElement('aside');
-  hud.id = 'pawnforge-hud';
-  hud.setAttribute('role', 'region');
-  hud.setAttribute('aria-label', 'PawnForge Coach overlay');
-  hud.innerHTML = `
+  function renderPanel(hud) {
+    hud.innerHTML = `
     <div id="pawnforge-hud-header">
       <div id="pawnforge-hud-title"><span id="pawnforge-hud-title-mark" aria-hidden="true">♟</span> <span id="pawnforge-hud-title-text">PawnForge Coach</span></div>
       <div id="pawnforge-mini-summary" aria-live="polite"></div>
@@ -517,6 +1050,346 @@
       <div class="pawnforge-hint" id="pawnforge-hint">The overlay reads a page FEN when available, then visible board pieces.</div>
     </div>
   `;
+  }
+
+  function placeOnSquare(element, rect) {
+    element.style.left = `${rect.left + 2}px`;
+    element.style.top = `${rect.top + 2}px`;
+    element.style.width = `${Math.max(0, rect.width - 4)}px`;
+    element.style.height = `${Math.max(0, rect.height - 4)}px`;
+  }
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const MULTI_ARROW_STYLES = [
+    { stroke: 'rgba(239, 68, 68, 0.85)', fill: 'rgba(239, 68, 68, 0.92)', scale: 1 },
+    { stroke: 'rgba(56, 189, 248, 0.62)', fill: 'rgba(56, 189, 248, 0.72)', scale: 0.82 },
+    { stroke: 'rgba(245, 158, 11, 0.52)', fill: 'rgba(245, 158, 11, 0.62)', scale: 0.72 }
+  ];
+
+  function buildArrowShapes(board, origin, target, { stroke, fill, scale }) {
+    const x1 = origin.left - board.rect.left + origin.width / 2;
+    const y1 = origin.top - board.rect.top + origin.height / 2;
+    const x2 = target.left - board.rect.left + target.width / 2;
+    const y2 = target.top - board.rect.top + target.height / 2;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const distance = Math.hypot(dx, dy);
+    if (distance < 4) return [];
+
+    const ux = dx / distance;
+    const uy = dy / distance;
+    const squareSize = Math.min(origin.width, origin.height);
+    const headLen = Math.max(10, Math.min(squareSize * 0.42, distance * 0.45)) * scale;
+    const headWidth = headLen * 0.78;
+    const shaftWidth = Math.max(3, squareSize * 0.16 * scale);
+    const startOffset = Math.min(squareSize * 0.22, distance * 0.2);
+    const sx = x1 + ux * startOffset;
+    const sy = y1 + uy * startOffset;
+    const bx = x2 - ux * headLen;
+    const by = y2 - uy * headLen;
+    const px = -uy * (headWidth / 2);
+    const py = ux * (headWidth / 2);
+
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', sx.toFixed(1));
+    line.setAttribute('y1', sy.toFixed(1));
+    line.setAttribute('x2', bx.toFixed(1));
+    line.setAttribute('y2', by.toFixed(1));
+    line.setAttribute('stroke', stroke);
+    line.setAttribute('stroke-width', shaftWidth.toFixed(1));
+    line.setAttribute('stroke-linecap', 'round');
+
+    const head = document.createElementNS(SVG_NS, 'polygon');
+    head.setAttribute('points', `${x2.toFixed(1)},${y2.toFixed(1)} ${(bx + px).toFixed(1)},${(by + py).toFixed(1)} ${(bx - px).toFixed(1)},${(by - py).toFixed(1)}`);
+    head.setAttribute('fill', fill);
+    return [line, head];
+  }
+
+  function pieceMarker(className, kind, square) {
+    const marker = document.createElement('div');
+    marker.className = `pawnforge-pointer ${className}`;
+    marker.dataset.pawnforgePointer = kind;
+    marker.dataset.square = square;
+    return marker;
+  }
+
+  // ── Engine client: the extension relay, or the server directly ──
+
+  // `status` is the HTTP status of a reply; it stays undefined when the server could not be reached.
+  function engineError(message, status) {
+    return Object.assign(new Error(message || 'Engine error.'), { status });
+  }
+
+  // The server-sent events of a streamed reply, parsed.
+  function analysisEvents(response) {
+    let buffer = '';
+    return response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        const events = (buffer + chunk).split(/\r?\n\r?\n/);
+        buffer = events.pop();
+        for (const event of events) {
+          const line = event.split('\n').find((entry) => entry.startsWith('data: '));
+          if (line) controller.enqueue(JSON.parse(line.slice(6)));
+        }
+      }
+    }));
+  }
+
+  // Resolves with the final result; `onPartial` receives each completed depth on the way.
+  function readStreamResult(response, onPartial) {
+    const reader = analysisEvents(response).getReader();
+    const next = () => reader.read().then(({ done, value: event }) => {
+      if (done) throw new Error('Analysis stream ended before completion.');
+      if (event.type === 'final') return event.result;
+      if (event.type === 'error') throw engineError(event.error, event.status ?? 500);
+      if (event.type === 'partial') onPartial(event.result, event.depth, event.targetDepth);
+      return next();
+    });
+    return next().finally(() => reader.cancel().catch(() => { }));
+  }
+
+  // `runtime` is chrome.runtime inside the extension, or null when the script runs in the page.
+  function createEngineClient({ runtime, getEndpoint }) {
+    // Persistent streaming port reused across requests in this tab.
+    let streamPort = null;
+    const streamHandlers = new Map();
+
+    function disconnectStreamPort() {
+      if (!streamPort) return;
+      const port = streamPort;
+      streamPort = null;
+      try { port.disconnect(); } catch { /* Port already disconnected. */ }
+      const handlers = [...streamHandlers.values()];
+      streamHandlers.clear();
+      for (const handler of handlers) handler.reject(new Error('Extension relay disconnected.'));
+    }
+
+    function ensureStreamPort() {
+      if (streamPort) return streamPort;
+      const port = runtime.connect({ name: 'pawnforge-stream' });
+      streamPort = port;
+      port.onDisconnect.addListener(() => {
+        if (streamPort === port) streamPort = null;
+        const reason = runtime.lastError?.message || 'Extension relay disconnected.';
+        const handlers = [...streamHandlers.values()];
+        streamHandlers.clear();
+        for (const handler of handlers) handler.reject(new Error(reason));
+      });
+      port.onMessage.addListener((message) => {
+        const handler = streamHandlerFor(message);
+        if (!handler) return;
+        const event = message?.type === 'chunk' ? message.payload : message;
+        if (event?.type === 'partial') handler.onPartial(event.result, event.depth, event.targetDepth);
+        if (event?.type === 'final') handler.resolve(event.result);
+        // An error inside the stream came from a server that answered; a relay error may not have.
+        if (event?.type === 'error') handler.reject(engineError(event.error, event.status ?? (event === message ? undefined : 500)));
+      });
+      return port;
+    }
+
+    function streamHandlerFor(message) {
+      if (message?.requestId !== undefined) return streamHandlers.get(message.requestId);
+      if (streamHandlers.size === 1) return streamHandlers.values().next().value;
+      return null;
+    }
+
+    function streamPortRequest(payload, { channel, relayId, controller, onPartial }) {
+      return new Promise((resolve, reject) => {
+        const { signal } = controller;
+        signal.throwIfAborted();
+        const port = ensureStreamPort();
+        let settled = false;
+        const finish = (callback, value) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          streamHandlers.delete(relayId);
+          callback(value);
+        };
+        const onAbort = () => {
+          try {
+            port.postMessage({ type: 'cancel-analysis', channel, requestId: relayId });
+          } catch { /* Port already disconnected. */ }
+          finish(reject, signal.reason);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        streamHandlers.set(relayId, {
+          onPartial,
+          resolve: (value) => finish(resolve, value),
+          reject: (error) => finish(reject, error)
+        });
+        try {
+          port.postMessage({ type: 'analyze-position', channel, requestId: relayId, endpoint: getEndpoint(), payload });
+        } catch (error) {
+          disconnectStreamPort();
+          finish(reject, error);
+        }
+      });
+    }
+
+    // Each channel has its own relay slot, so piece move scores never cancel the main analysis.
+    async function relayEngineRequest(payload, { channel, relayId, controller, onPartial }) {
+      const { signal } = controller;
+      signal.throwIfAborted();
+      if (onPartial && typeof runtime.connect === 'function') {
+        return streamPortRequest(payload, { channel, relayId, controller, onPartial });
+      }
+      const cancel = () => {
+        try {
+          runtime.sendMessage({ type: 'cancel-analysis', channel, requestId: relayId }).catch(() => { });
+        } catch { /* An orphaned extension has no relay left to cancel. */ }
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        const result = await runtime.sendMessage({ type: 'analyze-position', channel, requestId: relayId, endpoint: getEndpoint(), payload });
+        if (result?.error) throw engineError(result.error, result.status);
+        return result.data;
+      } finally {
+        signal.removeEventListener('abort', cancel);
+      }
+    }
+
+    async function engineRequest(payload, { channel, relayId, controller, directUrl = getEndpoint(), directBody = payload, onPartial = null }) {
+      if (runtime) return relayEngineRequest(payload, { channel, relayId, controller, onPartial });
+
+      const response = await fetch(directUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(onPartial ? { ...directBody, stream: true } : directBody),
+        signal: controller.signal
+      });
+      const contentType = response.headers?.get('content-type') ?? '';
+      if (onPartial && response.ok && contentType.includes('text/event-stream') && response.body) {
+        return readStreamResult(response, onPartial);
+      }
+      const data = await response.json();
+      if (!response.ok) throw engineError(data.error || `Engine returned HTTP ${response.status}`, response.status);
+      return data;
+    }
+
+    return { request: engineRequest, disconnect: disconnectStreamPort };
+  }
+
+  const root = globalThis;
+  const existingHud = document.getElementById('pawnforge-hud');
+
+  if (root.__pawnforge_overlay_loaded) {
+    if (existingHud) {
+      existingHud.hidden = !existingHud.hidden;
+      existingHud.setAttribute('aria-hidden', String(existingHud.hidden));
+    }
+    return;
+  }
+
+  // A HUD without this world's flag belongs to an orphaned script (for example after the
+  // extension reloads); detaching it makes that instance shut itself down.
+  existingHud?.remove();
+  document.getElementById('pawnforge-style')?.remove();
+  document.querySelectorAll('[data-pawnforge-pointer]').forEach((element) => element.remove());
+
+  root.__pawnforge_overlay_loaded = true;
+
+  const DEFAULT_ENDPOINT = 'http://127.0.0.1:4173/api/analyze/position';
+  const isExtension = Boolean(root.chrome?.runtime?.id);
+  // Reloading or updating the extension orphans this script; its runtime id then disappears.
+  const extensionContextAlive = () => {
+    try { return Boolean(root.chrome?.runtime?.id); } catch (_error) { return false; }
+  };
+  const extensionRuntime = isExtension ? root.chrome.runtime : null;
+  const extensionStorage = isExtension ? root.chrome.storage?.local : null;
+
+  let active = true;
+  let endpoint = DEFAULT_ENDPOINT;
+  let sideMode = 'auto';
+  // Board placement a manual side choice was made for; the side to move changes after every move.
+  let manualSidePlacement = null;
+  // Engine search depth; higher is stronger but slower.
+  const DEPTH_CHOICES = [8, 12, 16, 20];
+  let depth = DEPTH_CHOICES[0];
+  // Candidate lines requested per position (1, 3, or 5).
+  const MULTI_PV_CHOICES = new Set([1, 3, 5]);
+  let multiPv = 5;
+  // Optional time cap in ms (0 = depth-only).
+  const MOVETIME_CHOICES = new Set([0, 150, 300, 500, 1000]);
+  let movetime = 0;
+  let multiArrows = false;
+  let onlyMyTurn = false;
+  // Bot-game modes: play at a rated strength, or lose believably around a chosen move.
+  // They are offered only while the opponent is a computer (see isBotGame).
+  const BOT_MODES = ['coach', 'elo:1320', 'elo:1600', 'elo:1900', 'elo:2200', 'elo:2500', 'lose:25', 'lose:30', 'lose:40', 'lose:50'];
+  let botMode = 'coach';
+  let botGameDetected = false;
+  let minimized = false;
+  let lastPositionKey = '';
+  let manualFen = null;
+  let failedAnalysis = null;
+  // Position whose engine lines are on screen, so a failed refinement can keep them.
+  let shownFen = null;
+  let selectedMove = null;
+  let hudPosition = null;
+  let hudSizeObserver = null;
+  let activeCandidates = [];
+  let currentSnapshot = null;
+  let pointerMove = null;
+  let analysisRequest = 0;
+  let analysisController = null;
+  let analysisInFlight = false;
+  let observedPositionKey = '';
+  let observedPositionAt = 0;
+  let pageFenPromise = null;
+  let pendingAnalysis = null;
+  const instanceId = crypto.getRandomValues(new Uint32Array(4)).join('-');
+  let pollTimer = 0;
+  let boardSizeObserver = null;
+  let boardObserver = null;
+  let boardObserveTarget = null;
+  let boardSettleTimer = 0;
+  let stabilityTimer = 0;
+  let boardVersion = 0;
+  let lastCheckedBoardVersion = -1;
+  let lastPositionReadAt = 0;
+  let viewportRaf = 0;
+  let pointerElements = [];
+  const engine = createEngineClient({ runtime: extensionRuntime, getEndpoint: () => endpoint });
+  // Client-side LRU cache for instant back/forward navigation.
+  const POSITION_CACHE_MAX = 150;
+  const positionCache = new Map();
+  // The last analysed position, kept so the next one can be judged as the move that followed it.
+  let previousAnalysis = null;
+  let verdictMarker = null;
+  // Piece move scores: when a piece is selected, every legal move it has is scored on the board.
+  const PIECE_SCORE_FORMATS = ['mover', 'white', 'loss'];
+  // Off until the user turns it on, which shows the fair-play notice.
+  let pieceScoresEnabled = false;
+  let pieceScoreFormat = 'mover';
+  // { fen, square, board, moves } for the selected piece; moves is null while the engine works.
+  let pieceScores = null;
+  let pieceMarkers = [];
+  let pieceRequest = 0;
+  let pieceController = null;
+  // Reuse scores while the player explores pieces in the same position and engine settings.
+  let pieceCacheContext = '';
+  const pieceMoveCache = new Map();
+
+  // Page FENs can refresh immediately. DOM pieces need time to settle. Polling is a
+  // lightweight fallback for non-DOM FEN changes and extension-context health checks.
+  const POLL_INTERVAL_MS = 250;
+  const BOARD_SETTLE_MS = 35;
+  const IDLE_POSITION_READ_MS = 750;
+  const POSITION_STABILITY_MS = 80;
+  const INITIAL_RETRY_MS = 1000;
+  const MAX_RETRY_MS = 8000;
+
+  const style = document.createElement('style');
+  style.id = 'pawnforge-style';
+  style.textContent = STYLES;
+  (document.head || document.documentElement).appendChild(style);
+
+  const hud = document.createElement('aside');
+  hud.id = 'pawnforge-hud';
+  hud.setAttribute('role', 'region');
+  hud.setAttribute('aria-label', 'PawnForge Coach overlay');
+  renderPanel(hud);
   document.body.appendChild(hud);
 
   const switchEl = hud.querySelector('#pawnforge-coach-switch');
@@ -552,6 +1425,7 @@
   const pieceFormatEl = hud.querySelector('#pawnforge-piece-format');
   const pieceStatusEl = hud.querySelector('#pawnforge-piece-status');
   endpointEl.value = endpoint;
+  applyMinimized();
 
   function setMessage(text) {
     msgEl.textContent = text;
@@ -574,13 +1448,10 @@
     verdictMarker = null;
   }
 
-  function effectiveMultiPv() {
-    return multiPv;
-  }
-
   function clearAnalysisUi({ keepEvalBar = false, keepVerdict = false } = {}) {
     selectedMove = null;
     activeCandidates = [];
+    shownFen = null;
     const exactPositionAvailable = active && currentSnapshot?.fen && !currentSnapshot.approximate;
     copyFenEl.disabled = !exactPositionAvailable;
     openPositionEl.disabled = !exactPositionAvailable;
@@ -614,378 +1485,6 @@
     pieceStatusEl.textContent = '';
   }
 
-  function isFenLike(value) {
-    if (typeof value !== 'string') return false;
-    const fields = value.trim().split(/\s+/);
-    if (fields.length !== 6 || !/^[wb]$/.test(fields[1])) return false;
-    const rows = fields[0].split('/');
-    if (rows.length !== 8) return false;
-    return rows.every((row) => {
-      let count = 0;
-      for (const token of row) {
-        if (/\d/.test(token)) count += Number(token);
-        else if (/[prnbqkPRNBQK]/.test(token)) count += 1;
-        else return false;
-      }
-      return count === 8;
-    });
-  }
-
-  function normaliseFen(value) {
-    if (!isFenLike(value)) return null;
-    const fields = value.trim().split(/\s+/);
-    return fields.join(' ');
-  }
-
-  function classText(element) {
-    if (!element) return '';
-    const value = element.getAttribute?.('class');
-    return typeof value === 'string' ? value.toLowerCase() : '';
-  }
-
-  function median(values) {
-    const sorted = values.toSorted((a, b) => a - b);
-    const middle = Math.floor(sorted.length / 2);
-    return sorted.length % 2 ? sorted.at(middle) : (sorted.at(middle - 1) + sorted.at(middle)) / 2;
-  }
-
-  // The board element's box minus its border and padding: some themes draw the squares inset.
-  function contentRect(element) {
-    const rect = element.getBoundingClientRect();
-    const computed = window.getComputedStyle?.(element);
-    if (!computed || !element.offsetWidth || !element.offsetHeight) return rect;
-    const scaleX = rect.width / element.offsetWidth;
-    const scaleY = rect.height / element.offsetHeight;
-    const px = (name) => Number.parseFloat(computed.getPropertyValue(name)) || 0;
-    const left = rect.left + (px('border-left-width') + px('padding-left')) * scaleX;
-    const right = rect.right - (px('border-right-width') + px('padding-right')) * scaleX;
-    const top = rect.top + (px('border-top-width') + px('padding-top')) * scaleY;
-    const bottom = rect.bottom - (px('border-bottom-width') + px('padding-bottom')) * scaleY;
-    if (right - left < 8 || bottom - top < 8) return rect;
-    return { left, top, right, bottom, width: right - left, height: bottom - top, x: left, y: top };
-  }
-
-  // Where pieces name their own square (chess.com: square-<file><rank>), their rendered positions
-  // give the real grid and which way it faces, whatever box the site wraps around the squares
-  // (a board element larger than its squares put every highlight off its square).
-  function gridFromPieces(board, outer) {
-    const items = [];
-    for (const element of board.querySelectorAll('[class*="square-"], [data-square]')) {
-      if (element.closest?.('#pawnforge-hud')) continue;
-      const square = explicitSquare(element);
-      if (!square) continue;
-      const rect = element.getBoundingClientRect();
-      if (rect.width < 4 || rect.height < 4 || rect.width > outer.width / 4 || rect.height > outer.height / 4) continue;
-      items.push({ square, rect });
-    }
-    if (items.length < 2) return null;
-    const width = median(items.map((item) => item.rect.width));
-    const height = median(items.map((item) => item.rect.height));
-    const fits = ['white', 'black'].map((orientation) => {
-      const origins = items.map(({ square, rect }) => {
-        const fileIndex = square.charCodeAt(0) - 97;
-        const rank = Number(square[1]);
-        const xIndex = orientation === 'black' ? 7 - fileIndex : fileIndex;
-        const yIndex = orientation === 'black' ? rank - 1 : 8 - rank;
-        return { x: rect.left - xIndex * width, y: rect.top - yIndex * height };
-      });
-      const left = median(origins.map((origin) => origin.x));
-      const top = median(origins.map((origin) => origin.y));
-      const inliers = origins.filter((origin) => Math.abs(origin.x - left) < width * 0.25 && Math.abs(origin.y - top) < height * 0.25).length;
-      return { orientation, left, top, inliers };
-    });
-    const [best, other] = fits.toSorted((a, b) => b.inliers - a.inliers);
-    if (best.inliers < 2 || best.inliers === other.inliers || best.inliers < items.length / 2) return null;
-    const rect = { left: best.left, top: best.top, width: width * 8, height: height * 8, x: best.left, y: best.top, right: best.left + width * 8, bottom: best.top + height * 8 };
-    // The grid must lie on the board element; anything else means the pieces are not its squares.
-    const tolerance = Math.max(width, height) * 0.5;
-    if (rect.left < outer.left - tolerance || rect.top < outer.top - tolerance || rect.right > outer.right + tolerance || rect.bottom > outer.bottom + tolerance) return null;
-    return { rect, orientation: best.orientation };
-  }
-
-  // The squares' rectangle on screen and the side the board is seen from.
-  function boardGeometry(element) {
-    const outer = element.getBoundingClientRect();
-    const grid = gridFromPieces(element, outer);
-    if (grid) return grid;
-    return { rect: contentRect(element), orientation: boardOrientation(element) };
-  }
-
-  function boardModelFor(element) {
-    return { element, ...boardGeometry(element) };
-  }
-
-  function boardOrientation(board) {
-    const flipped = board?.closest('.ct-board-squares')?.closest('chess-board')?.getAttribute('flipped');
-    if (flipped && flipped !== 'false') return 'black';
-    const elements = [board, board?.parentElement, board?.parentElement?.parentElement];
-    const attributes = elements.flatMap((element) => [
-      element?.getAttribute?.('data-orientation') || '',
-      element?.getAttribute?.('data-side') || '',
-      element?.getAttribute?.('data-flipped') || '',
-      classText(element)
-    ]).join(' ');
-    const explicitlyFlipped = elements.some((element) => element?.getAttribute?.('data-flipped') === 'true'
-      || element?.getAttribute?.('data-orientation') === 'black');
-    return explicitlyFlipped || /orientation[-_ ]?black|flipped|\bblack[-_ ]?bottom\b/.test(attributes) ? 'black' : 'white';
-  }
-
-  function isSquareBoard(rect) {
-    return rect && rect.width >= 160 && rect.height >= 160 && rect.width / rect.height > 0.72 && rect.width / rect.height < 1.38;
-  }
-
-  function cachedBoardModel() {
-    if (cachedBoardElement?.isConnected && !cachedBoardElement.closest?.('#pawnforge-hud')) {
-      const rect = cachedBoardElement.getBoundingClientRect();
-      if (isSquareBoard(rect)) {
-        const pieceCount = cachedBoardElement.querySelectorAll(PIECE_SELECTOR).length;
-        if (pieceCount > 0 || cachedBoardElement.matches('wc-chess-board, chess-board, cg-board, .cg-board, .ct-board-squares')) {
-          return { ...boardModelFor(cachedBoardElement), area: rect.width * rect.height, pieceCount };
-        }
-      }
-      cachedBoardElement = null;
-    }
-    return null;
-  }
-
-  function findBoardModel() {
-    const cached = cachedBoardModel();
-    if (cached) return cached;
-    const selectors = [
-      'wc-chess-board',
-      'chess-board',
-      'cg-board',
-      '.cg-board',
-      '.ct-board-squares',
-      '[data-board]',
-      '[role="grid"]',
-      '[class*="chessboard" i]',
-      '[class*="chess-board" i]',
-      '[class*="board" i]'
-    ];
-    const candidates = [];
-    const seen = new Set();
-    for (const selector of selectors) {
-      for (const element of document.querySelectorAll(selector)) {
-        if (seen.has(element) || element.id === 'pawnforge-hud' || element.closest?.('#pawnforge-hud')) continue;
-        seen.add(element);
-        const rect = element.getBoundingClientRect();
-        if (isSquareBoard(rect)) candidates.push({ element, rect, area: rect.width * rect.height });
-      }
-    }
-    const scored = candidates.map((candidate) => ({
-      ...candidate,
-      pieceCount: candidate.element.querySelectorAll(PIECE_SELECTOR).length
-    }));
-    // A wrapper around a board holds the same pieces; keep the innermost element so the board's own
-    // orientation markers (lichess: cg-wrap.orientation-black around cg-board) apply.
-    const innermost = scored.filter((outer) => !scored.some((inner) => (
-      inner !== outer && outer.element.contains(inner.element) && inner.pieceCount > 0
-    )));
-    // Prefer the main board's size over piece count: an endgame must not lose to a mini game.
-    const withPieces = innermost.filter((candidate) => candidate.pieceCount > 0);
-    const selected = (withPieces.length ? withPieces : innermost)
-      .toSorted((a, b) => b.area - a.area || b.pieceCount - a.pieceCount)[0];
-    cachedBoardElement = selected?.element ?? null;
-    return selected ? { ...selected, ...boardGeometry(selected.element) } : null;
-  }
-
-  function pieceToken(element) {
-    const text = [
-      element.getAttribute?.('data-piece'),
-      element.getAttribute?.('data-color'),
-      element.getAttribute?.('data-type'),
-      classText(element)
-    ].filter(Boolean).join(' ').toLowerCase()
-      .replace(/\bct-piece-(white|black)(?=pawn|knight|bishop|rook|queen|king)/, '$1 ');
-    const compact = text.match(/(?:^|\s)([wb])([pnbrqk])(?:\s|$)/);
-    if (compact) return compact[1] === 'w' ? compact[2].toUpperCase() : compact[2];
-    const type = text.match(/\b(pawn|knight|bishop|rook|queen|king)\b/);
-    if (!type) return null;
-    const pieceByName = { pawn: 'P', knight: 'N', bishop: 'B', rook: 'R', queen: 'Q', king: 'K' };
-    const symbol = pieceByName[type[1]];
-    const isBlack = /\bblack\b|\bdark\b/.test(text);
-    const isWhite = /\bwhite\b|\blight\b/.test(text);
-    return isBlack ? symbol.toLowerCase() : isWhite ? symbol : null;
-  }
-
-  function squareFromPoint(rect, x, y, orientation) {
-    const xIndex = Math.max(0, Math.min(7, Math.floor(((x - rect.left) / rect.width) * 8)));
-    const yIndex = Math.max(0, Math.min(7, Math.floor(((y - rect.top) / rect.height) * 8)));
-    const fileIndex = orientation === 'black' ? 7 - xIndex : xIndex;
-    const rank = orientation === 'black' ? yIndex + 1 : 8 - yIndex;
-    return `${String.fromCharCode(97 + fileIndex)}${rank}`;
-  }
-
-  function explicitSquare(element) {
-    const dataSquare = element.getAttribute?.('data-square') || element.getAttribute?.('data-position');
-    if (/^[a-h][1-8]$/.test(dataSquare || '')) return dataSquare.toLowerCase();
-    const match = classText(element).match(/(?:^|\s)square-([1-8])([1-8])(?:\s|$)/);
-    if (!match) return null;
-    return `${String.fromCharCode(96 + Number(match[1]))}${match[2]}`;
-  }
-
-  function sideFromDom(board) {
-    const elements = [board?.element, board?.element?.parentElement, board?.element?.parentElement?.parentElement];
-    for (const element of elements) {
-      if (!element) continue;
-      for (const attribute of ['data-turn', 'data-side-to-move', 'aria-label']) {
-        const value = (element.getAttribute(attribute) || '').toLowerCase();
-        if (attribute !== 'aria-label' && /^(white|w)$/.test(value)) return 'w';
-        if (attribute !== 'aria-label' && /^(black|b)$/.test(value)) return 'b';
-        if (/\bwhite\b|^w$/.test(value) && /turn|move|side|^w$/.test(value)) return 'w';
-        if (/\bblack\b|^b$/.test(value) && /turn|move|side|^b$/.test(value)) return 'b';
-      }
-      const classes = classText(element);
-      if (/turn[-_ ]?white|white[-_ ]?to[-_ ]?move|white[-_ ]?turn/.test(classes)) return 'w';
-      if (/turn[-_ ]?black|black[-_ ]?to[-_ ]?move|black[-_ ]?turn/.test(classes)) return 'b';
-    }
-    return null;
-  }
-
-  function moveRowText(value) {
-    return String(value || '').replace(/\s+/g, ' ').trim();
-  }
-
-  function opposite(color) {
-    return color === 'w' ? 'b' : 'w';
-  }
-
-  // The highlighted ply in a site's move list is the move that produced the shown position.
-  function sideFromSelectedPly() {
-    // chess.com: <div class="node white-move selected"> (the highlight may sit on a child span).
-    for (const element of document.querySelectorAll('.node.selected, .node .selected, [data-node].selected')) {
-      const node = element.closest('.node, [data-node]');
-      const classes = classText(node);
-      if (/\bwhite-move\b|\bwhite\b/.test(classes)) return 'b';
-      if (/\bblack-move\b|\bblack\b/.test(classes)) return 'w';
-    }
-    // lichess: <l4x><i5z>7</i5z><kwdb class="a1t">h4</kwdb>..., analysis: <index>7.</index><move class="active">.
-    const active = document.querySelector('l4x kwdb.a1t, .tview2 move.active');
-    const previous = active?.previousElementSibling;
-    if (previous) {
-      const tag = previous.tagName.toLowerCase();
-      if (tag === 'i5z') return 'b';
-      if (tag === 'kwdb' || tag === 'move') return 'w';
-      if (tag === 'index') return /\.\.\.\s*$/.test(previous.textContent) ? 'w' : 'b';
-    }
-    return null;
-  }
-
-  // Sites highlight the last move's squares; the piece now on them belongs to the side that just moved.
-  function sideFromLastMoveHighlight(board, squares) {
-    const colors = new Set();
-    for (const element of board.element.querySelectorAll('.last-move, .highlight, [class*="last-move" i]')) {
-      let square = explicitSquare(element);
-      if (!square) {
-        const rect = element.getBoundingClientRect();
-        if (rect.width < 4 || rect.height < 4) continue;
-        square = squareFromPoint(board.rect, rect.left + rect.width / 2, rect.top + rect.height / 2, board.orientation);
-      }
-      const piece = squares.get(square);
-      if (piece) colors.add(piece === piece.toUpperCase() ? 'w' : 'b');
-    }
-    // A user-selected square can carry the same class; conflicting colours mean no answer.
-    return colors.size === 1 ? opposite([...colors][0]) : null;
-  }
-
-  function sideFromMoveListText() {
-    const containers = [...document.querySelectorAll('l4x, .moves, .move-list, .tview2, [class*="move-list" i], [class*="moves" i]')];
-    const scope = containers.length ? containers.flatMap((container) => [...container.querySelectorAll('*')]) : [...document.querySelectorAll('body *')];
-    const rows = [];
-    for (const element of scope) {
-      const text = moveRowText(element.textContent);
-      if (!/^\d+\.\s*\S+(?:\s+\S+)?$/.test(text)) continue;
-      rows.push(text);
-    }
-    const lastRow = rows.at(-1);
-    if (!lastRow) return null;
-    const match = lastRow.match(/^\d+\.\s*\S+(?:\s+(\S+))?$/);
-    if (!match) return null;
-    return match[1] ? 'w' : 'b';
-  }
-
-  function readDomPosition() {
-    const board = findBoardModel();
-    if (!board) return null;
-    const pieces = [];
-    const seen = new Set();
-    for (const selector of PIECE_SELECTOR.split(', ')) {
-      for (const element of board.element.querySelectorAll(selector)) {
-        if (seen.has(element)) continue;
-        seen.add(element);
-        const piece = pieceToken(element);
-        if (!piece) continue;
-        const computed = window.getComputedStyle(element);
-        const isVisible = computed.display !== 'none' && computed.visibility !== 'hidden' && Number(computed.opacity || 1) > 0.05;
-        if (!isVisible) continue;
-        const square = explicitSquare(element);
-        if (square) {
-          pieces.push({ piece, rect: null, square });
-          continue;
-        }
-        const rect = element.getBoundingClientRect();
-        if (rect.width > 2 && rect.height > 2 && rect.right > board.rect.left && rect.left < board.rect.right && rect.bottom > board.rect.top && rect.top < board.rect.bottom) {
-          pieces.push({ piece, rect, square: null });
-        }
-      }
-    }
-    if (pieces.length < 2) return null;
-    const explicitPieces = pieces.filter((item) => item.square);
-    const sourcePieces = explicitPieces.length >= 2 ? explicitPieces : pieces;
-    const squares = new Map();
-    for (const item of sourcePieces) {
-      const square = item.square || squareFromPoint(board.rect, item.rect.left + item.rect.width / 2, item.rect.top + item.rect.height / 2, board.orientation);
-      squares.set(square, item.piece);
-    }
-    const rows = [];
-    for (let rank = 8; rank >= 1; rank -= 1) {
-      let empty = 0;
-      let row = '';
-      for (let file = 0; file < 8; file += 1) {
-        const piece = squares.get(`${String.fromCharCode(97 + file)}${rank}`);
-        if (!piece) empty += 1;
-        else {
-          if (empty) row += empty;
-          empty = 0;
-          row += piece;
-        }
-      }
-      if (empty) row += empty;
-      rows.push(row);
-    }
-    const pieceValues = [...squares.values()];
-    const whiteKingCount = pieceValues.filter((piece) => piece === 'K').length;
-    const blackKingCount = pieceValues.filter((piece) => piece === 'k').length;
-    const whitePawnCount = pieceValues.filter((piece) => piece === 'P').length;
-    const blackPawnCount = pieceValues.filter((piece) => piece === 'p').length;
-    if (pieceValues.length > 32 || whiteKingCount !== 1 || blackKingCount !== 1 || whitePawnCount > 8 || blackPawnCount > 8) {
-      return { board, unstable: true };
-    }
-    const detectors = [
-      [() => manualSideFor(rows.join('/')), 'chosen manually'],
-      [() => sideFromDom(board), 'board attributes'],
-      [() => sideFromChessTempo(board), 'turn marker'],
-      [sideFromSelectedPly, 'move list'],
-      [() => sideFromLastMoveHighlight(board, squares), 'last-move highlight'],
-      [sideFromRunningClock, 'running clock'],
-      [sideFromMoveListText, 'move list']
-    ];
-    for (const [detect, sideSource] of detectors) {
-      const side = detect();
-      if (side) return { fen: `${rows.join('/')} ${side} - - 0 1`, board, source: 'approximate visible board', approximate: true, sideSource };
-    }
-    return { board, sideUnknown: true };
-  }
-
-  function sideFromChessTempo(board) {
-    const holder = board.element.closest('.ct-board-inner-holder');
-    const marker = holder?.querySelector(':scope > .ct-board-to-move-marker');
-    if (marker?.classList.contains('ct-board-to-move-marker-white')) return 'w';
-    if (marker?.classList.contains('ct-board-to-move-marker-black')) return 'b';
-    return null;
-  }
-
   // A manual side applies to the position it was chosen for; once a move changes the board,
   // detection returns to Auto because the chosen side would now be the wrong one.
   function manualSideFor(placement) {
@@ -998,15 +1497,23 @@
     return null;
   }
 
-  // lichess (live games): the running clock belongs to the side to move.
-  function sideFromRunningClock() {
-    const classes = classText(document.querySelector('.rclock.running'));
-    if (/\brclock-white\b/.test(classes)) return 'w';
-    if (/\brclock-black\b/.test(classes)) return 'b';
-    return null;
+  // Asks page-fen-bridge.js, which can see the page's own objects, for a FEN.
+  function readIsolatedWorldFen() {
+    const callFen = (owner) => {
+      try { return owner?.fen?.(); } catch { return null; }
+    };
+    const candidates = [
+      callFen(root.game),
+      callFen(root.chess),
+      root.__PAWNFORGE_FEN__,
+      document.querySelector('input#fenInput, input[name="fen"], input.fen')?.value,
+      // lichess analysis board: <div class="pair"><label>FEN</label><input class="copyable" value="...">
+      ...[...document.querySelectorAll('.pair input.copyable')].map((input) => input.value)
+    ];
+    return candidates.map(normaliseFen).find(Boolean) || null;
   }
 
-  function readBridgedMainWorldFen() {
+  function readBridgedFen() {
     const replyEvent = `pawnforge:fen:${crypto.getRandomValues(new Uint32Array(2)).join('-')}`;
     let responded = false;
     let raw = '';
@@ -1020,34 +1527,14 @@
     } finally {
       document.removeEventListener(replyEvent, onReply);
     }
-    return { responded, fen: responded ? normaliseFen(raw) : null };
-  }
-
-  function readIsolatedWorldFen() {
-    const candidates = [
-      typeof root.game?.fen === 'function' ? root.game.fen() : null,
-      typeof root.chess?.fen === 'function' ? root.chess.fen() : null,
-      root.__PAWNFORGE_FEN__,
-      document.querySelector('input#fenInput, input[name="fen"], input.fen')?.value,
-      // lichess analysis board: <div class="pair"><label>FEN</label><input class="copyable" value="...">
-      ...[...document.querySelectorAll('.pair input.copyable')].map((input) => input.value)
-    ];
-    return candidates.map(normaliseFen).find(Boolean) || null;
-  }
-
-  function readSameWorldFen() {
-    const bridged = readBridgedMainWorldFen();
-    if (bridged.fen) return bridged.fen;
-    return readIsolatedWorldFen();
+    return { responded, fen: responded ? normaliseFen(raw) : readIsolatedWorldFen() };
   }
 
   function readPageFen() {
-    const bridged = readBridgedMainWorldFen();
-    if (bridged.fen) return Promise.resolve(bridged.fen);
-    const isolated = readIsolatedWorldFen();
+    const bridged = readBridgedFen();
     // If the MAIN-world bridge responded with no FEN, skip the executeScript IPC round-trip.
-    if (isolated || bridged.responded || !isExtension || !extensionRuntime?.sendMessage) {
-      return Promise.resolve(isolated);
+    if (bridged.fen || bridged.responded || !isExtension || !extensionRuntime?.sendMessage) {
+      return Promise.resolve(bridged.fen);
     }
     if (!extensionContextAlive()) {
       shutdown();
@@ -1112,30 +1599,9 @@
       observeBoard(board?.element ?? null);
       return { fen: pageFen, source: 'page FEN', board };
     }
-    const dom = readDomPosition();
+    const dom = readDomPosition(manualSideFor);
     observeBoard(dom?.board?.element ?? null);
     return dom;
-  }
-
-  function squareRect(board, square) {
-    if (!board || !/^[a-h][1-8]$/.test(square)) return null;
-    const fileIndex = square.charCodeAt(0) - 97;
-    const rank = Number(square[1]);
-    const xIndex = board.orientation === 'black' ? 7 - fileIndex : fileIndex;
-    const yIndex = board.orientation === 'black' ? rank - 1 : 8 - rank;
-    return {
-      left: board.rect.left + (xIndex * board.rect.width) / 8,
-      top: board.rect.top + (yIndex * board.rect.height) / 8,
-      width: board.rect.width / 8,
-      height: board.rect.height / 8
-    };
-  }
-
-  function placeOnSquare(element, rect) {
-    element.style.left = `${rect.left + 2}px`;
-    element.style.top = `${rect.top + 2}px`;
-    element.style.width = `${Math.max(0, rect.width - 4)}px`;
-    element.style.height = `${Math.max(0, rect.height - 4)}px`;
   }
 
   function updatePieceMarkerPositions(cachedBoard = null) {
@@ -1149,53 +1615,6 @@
       const rect = squareRect(board, marker.dataset.square);
       if (rect) placeOnSquare(marker, rect);
     }
-  }
-
-  const SVG_NS = 'http://www.w3.org/2000/svg';
-
-  const MULTI_ARROW_STYLES = [
-    { stroke: 'rgba(239, 68, 68, 0.85)', fill: 'rgba(239, 68, 68, 0.92)', scale: 1 },
-    { stroke: 'rgba(56, 189, 248, 0.62)', fill: 'rgba(56, 189, 248, 0.72)', scale: 0.82 },
-    { stroke: 'rgba(245, 158, 11, 0.52)', fill: 'rgba(245, 158, 11, 0.62)', scale: 0.72 }
-  ];
-
-  function buildArrowShapes(board, origin, target, { stroke, fill, scale }) {
-    const x1 = origin.left - board.rect.left + origin.width / 2;
-    const y1 = origin.top - board.rect.top + origin.height / 2;
-    const x2 = target.left - board.rect.left + target.width / 2;
-    const y2 = target.top - board.rect.top + target.height / 2;
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const distance = Math.hypot(dx, dy);
-    if (distance < 4) return [];
-
-    const ux = dx / distance;
-    const uy = dy / distance;
-    const squareSize = Math.min(origin.width, origin.height);
-    const headLen = Math.max(10, Math.min(squareSize * 0.42, distance * 0.45)) * scale;
-    const headWidth = headLen * 0.78;
-    const shaftWidth = Math.max(3, squareSize * 0.16 * scale);
-    const startOffset = Math.min(squareSize * 0.22, distance * 0.2);
-    const sx = x1 + ux * startOffset;
-    const sy = y1 + uy * startOffset;
-    const bx = x2 - ux * headLen;
-    const by = y2 - uy * headLen;
-    const px = -uy * (headWidth / 2);
-    const py = ux * (headWidth / 2);
-
-    const line = document.createElementNS(SVG_NS, 'line');
-    line.setAttribute('x1', sx.toFixed(1));
-    line.setAttribute('y1', sy.toFixed(1));
-    line.setAttribute('x2', bx.toFixed(1));
-    line.setAttribute('y2', by.toFixed(1));
-    line.setAttribute('stroke', stroke);
-    line.setAttribute('stroke-width', shaftWidth.toFixed(1));
-    line.setAttribute('stroke-linecap', 'round');
-
-    const head = document.createElementNS(SVG_NS, 'polygon');
-    head.setAttribute('points', `${x2.toFixed(1)},${y2.toFixed(1)} ${(bx + px).toFixed(1)},${(by + py).toFixed(1)} ${(bx - px).toFixed(1)},${(by - py).toFixed(1)}`);
-    head.setAttribute('fill', fill);
-    return [line, head];
   }
 
   function updateMoveArrow(arrowSvg, board, origin, target) {
@@ -1270,123 +1689,16 @@
     updatePointerPositions();
   }
 
-  // Engine scores are from the side to move; show them from White's view like the sites' eval bars.
-  function whiteView(value, sideToMove) {
-    const score = Number(value);
-    return sideToMove === 'b' ? -score : score;
-  }
-
   function currentSideToMove() {
     return (currentSnapshot?.fen || '').split(' ')[1] === 'b' ? 'b' : 'w';
   }
 
-  function formatEvaluation(value) {
-    const score = Number(value);
-    if (!Number.isFinite(score)) return 'engine';
-    // The server encodes mate in N as ±(100000 - N) from the mover's view.
-    if (Math.abs(score) >= 99000) return `${score > 0 ? '' : '-'}#${100000 - Math.abs(score) || ''}`;
-    const formatted = (score / 100).toFixed(2);
-    return score >= 0 ? `+${formatted}` : formatted;
-  }
-
-  // Mirrors classify() and LOSS_CLAMP_CP in chess-analysis.js so overlay verdicts match game review.
-  const LOSS_CLAMP_CP = 1000;
   const VERDICT_COLORS = { best: '#4ade80', good: '#4ade80', inaccuracy: '#f59e0b', mistake: '#f97316', blunder: '#ef4444' };
-
-  function classifyLoss(deltaCp) {
-    if (deltaCp <= 20) return { key: 'best', label: 'Best' };
-    if (deltaCp <= 60) return { key: 'good', label: 'Good' };
-    if (deltaCp <= 150) return { key: 'inaccuracy', label: 'Inaccuracy' };
-    if (deltaCp <= 300) return { key: 'mistake', label: 'Mistake' };
-    return { key: 'blunder', label: 'Blunder' };
-  }
-
-  function clampEval(cp) {
-    return Math.max(-LOSS_CLAMP_CP, Math.min(LOSS_CLAMP_CP, cp));
-  }
-
-  function placementSquares(placement) {
-    const squares = new Map();
-    placement.split('/').forEach((row, rowIndex) => {
-      let file = 0;
-      for (const token of row) {
-        if (/\d/.test(token)) file += Number(token);
-        else squares.set(`${String.fromCharCode(97 + file++)}${8 - rowIndex}`, token);
-      }
-    });
-    return squares;
-  }
-
-  function pieceColor(piece) {
-    if (!piece) return null;
-    return piece === piece.toUpperCase() ? 'w' : 'b';
-  }
-
-  // Returns the UCI move that turns `beforeFen` into `afterFen`, or null when the two positions
-  // are not exactly one move apart (history navigation, a skipped ply, or a misread board).
-  function inferPlayedMove(beforeFen, afterFen) {
-    const [beforePlacement, mover] = beforeFen.split(' ');
-    const [afterPlacement, nextSide] = afterFen.split(' ');
-    if (nextSide !== opposite(mover)) return null;
-    const before = placementSquares(beforePlacement);
-    const after = placementSquares(afterPlacement);
-    const vacated = [];
-    const arrived = [];
-    let capturedElsewhere = 0;
-    for (let rank = 1; rank <= 8; rank += 1) {
-      for (let file = 0; file < 8; file += 1) {
-        const square = `${String.fromCharCode(97 + file)}${rank}`;
-        const was = before.get(square);
-        const now = after.get(square);
-        if (was === now) continue;
-        if (pieceColor(was) === mover) vacated.push(square);
-        if (pieceColor(now) === mover) arrived.push(square);
-        else if (now) return null;
-        else if (pieceColor(was) !== mover) capturedElsewhere += 1;
-      }
-    }
-    if (capturedElsewhere > 1) return null;
-    if (vacated.length === 1 && arrived.length === 1) {
-      const [from] = vacated;
-      const [to] = arrived;
-      const moved = before.get(from);
-      const landed = after.get(to);
-      if (moved === landed) return capturedElsewhere && moved.toLowerCase() !== 'p' ? null : `${from}${to}`;
-      const promotes = moved.toLowerCase() === 'p' && /[18]$/.test(to) && !capturedElsewhere;
-      return promotes ? `${from}${to}${landed.toLowerCase()}` : null;
-    }
-    if (vacated.length === 2 && arrived.length === 2 && !capturedElsewhere) {
-      const kingFrom = vacated.find((square) => before.get(square)?.toLowerCase() === 'k');
-      const kingTo = arrived.find((square) => after.get(square)?.toLowerCase() === 'k');
-      const rookMoved = vacated.some((square) => before.get(square)?.toLowerCase() === 'r');
-      if (kingFrom && kingTo && rookMoved) return `${kingFrom}${kingTo}`;
-    }
-    return null;
-  }
-
-  // Scores the move that led to `snapshot` against the best move found in the previous position.
-  function judgePlayedMove(previous, snapshot, data) {
-    const uci = inferPlayedMove(previous.fen, snapshot.fen);
-    const best = previous.topMoves[0];
-    if (!uci || !Number.isFinite(Number(best?.evalCp))) return null;
-    const listed = previous.topMoves.find((move) => move.uci === uci);
-    let playedCp = Number(listed?.evalCp);
-    if (!listed) {
-      // Evals are from the side to move, so the reply's best score negated is the mover's score.
-      const reply = Number(data.topMoves?.[0]?.evalCp ?? data.bestEvalCp);
-      if (!Number.isFinite(reply)) return null;
-      playedCp = -reply;
-    }
-    const bestCp = Number(best.evalCp);
-    const deltaCp = Math.max(0, clampEval(bestCp) - clampEval(playedCp));
-    const category = uci === best.uci ? classifyLoss(0) : classifyLoss(deltaCp);
-    return { uci, mover: previous.fen.split(' ')[1], category, best, bestCp, playedCp };
-  }
 
   function renderVerdict(verdict) {
     clearVerdict();
     if (!verdict) return;
-    const moveText = `${verdict.uci.slice(0, 2).toUpperCase()}➜${verdict.uci.slice(2, 4).toUpperCase()}`;
+    const moveText = moveLabel(verdict.played, '➜');
     const moverName = verdict.mover === 'b' ? 'Black' : 'White';
     verdictEl.style.setProperty('--pawnforge-verdict-color', VERDICT_COLORS[verdict.category.key]);
     const headline = document.createElement('div');
@@ -1399,7 +1711,7 @@
     if (!serious) return;
     const detail = document.createElement('div');
     detail.className = 'pawnforge-verdict-detail';
-    const bestText = `${verdict.best.uci.slice(0, 2).toUpperCase()}➜${verdict.best.uci.slice(2, 4).toUpperCase()}`;
+    const bestText = moveLabel(verdict.best, '➜');
     const bestWhite = formatEvaluation(whiteView(verdict.bestCp, verdict.mover));
     const playedWhite = formatEvaluation(whiteView(verdict.playedCp, verdict.mover));
     detail.textContent = `Eval ${bestWhite} → ${playedWhite} (White's view). Better was ${bestText}.`;
@@ -1415,34 +1727,6 @@
     }, { once: true });
     document.body.append(verdictMarker);
     updatePointerPositions();
-  }
-
-  function pieceNameAt(fen, square) {
-    const rows = String(fen || '').split(' ')[0].split('/');
-    const rank = Number(square?.[1]);
-    const file = square?.charCodeAt(0) - 97;
-    const row = rows[8 - rank];
-    if (!row || !Number.isInteger(file) || file < 0 || file > 7) return 'piece';
-    let fileIndex = 0;
-    for (const token of row) {
-      if (/\d/.test(token)) {
-        fileIndex += Number(token);
-      } else {
-        if (fileIndex === file) {
-          const names = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
-          return names[token.toLowerCase()] || 'piece';
-        }
-        fileIndex += 1;
-      }
-    }
-    return 'piece';
-  }
-
-  function formatUciMove(uci, separator = ' ➜ ') {
-    const from = uci.slice(0, 2).toUpperCase();
-    const to = uci.slice(2, 4).toUpperCase();
-    const promotion = uci.length > 4 ? `=${uci[4].toUpperCase()}` : '';
-    return `${from}${separator}${to}${promotion}`;
   }
 
   function updateEvalBar(evalCp) {
@@ -1472,12 +1756,12 @@
       : '';
     const turn = (currentSnapshot?.fen || '').split(' ')[1] === 'b' ? 'Black' : 'White';
     const pieceName = pieceNameAt(currentSnapshot?.fen, candidate.uci.slice(0, 2));
-    const moveLine = typeof candidate.pv === 'string' ? candidate.pv.split(/\s+/).slice(0, 5).join(' ') : '';
+    const moveLine = (typeof candidate.pv === 'string' ? candidate.pv.split(/\s+/).slice(0, 5).join(' ') : '');
     msgEl.replaceChildren();
     const summary = document.createElement('div');
     const move = document.createElement('span');
     move.className = 'pawnforge-move-tag';
-    move.textContent = formatUciMove(candidate.uci);
+    move.textContent = moveLabel(candidate);
     const evaluation = document.createElement('span');
     evaluation.className = 'pawnforge-eval-tag';
     evaluation.textContent = formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()));
@@ -1506,28 +1790,8 @@
     return Math.max(0, clampEval(Number(best.evalCp)) - clampEval(Number(candidate.evalCp)));
   }
 
-  // The line "Suggest weaker moves" recommends: the biggest loss within the inaccuracy band,
-  // else the closest weaker line under the cap, else the best line when every alternative is worse.
-  function weakerCandidateIndex(candidates) {
-    const bestCp = clampEval(Number(candidates[0]?.evalCp));
-    if (!Number.isFinite(bestCp)) return 0;
-    let chosen = 0;
-    let chosenLoss = -1;
-    candidates.forEach((candidate, index) => {
-      const loss = bestCp - clampEval(Number(candidate?.evalCp));
-      if (index === 0 || !Number.isFinite(loss) || loss > WEAKER_MAX_LOSS_CP) return;
-      const inBand = loss >= WEAKER_MIN_LOSS_CP;
-      const chosenInBand = chosenLoss >= WEAKER_MIN_LOSS_CP;
-      if ((inBand && (!chosenInBand || loss > chosenLoss)) || (!inBand && !chosenInBand && loss > chosenLoss)) {
-        chosen = index;
-        chosenLoss = loss;
-      }
-    });
-    return chosen;
-  }
-
   function updateMiniSummary(candidate) {
-    const move = formatUciMove(candidate.uci, '➜');
+    const move = moveLabel(candidate, '➜');
     const verdictLabel = verdictEl.querySelector('.pawnforge-verdict-label')?.textContent;
     const verdictSuffix = verdictLabel ? ` · ${verdictLabel}` : '';
     miniSummaryEl.textContent = `${move} ${formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()))}${verdictSuffix}`;
@@ -1549,7 +1813,7 @@
       rank.textContent = `#${index + 1}`;
       const move = document.createElement('span');
       move.className = 'pawnforge-candidate-move';
-      move.textContent = formatUciMove(candidate.uci);
+      move.textContent = moveLabel(candidate);
       const evaluation = document.createElement('span');
       evaluation.className = 'pawnforge-candidate-eval';
       evaluation.textContent = formatEvaluation(whiteView(candidate.evalCp, currentSideToMove()));
@@ -1567,6 +1831,7 @@
       candidateEl.appendChild(pill);
     });
     if (!activeCandidates.length) return;
+    shownFen = currentSnapshot?.fen ?? null;
     const pinnedIndex = activeCandidates.findIndex((candidate) => candidate.uci === selectedMove);
     const selectedIndex = pinnedIndex < 0 ? suggested : pinnedIndex;
     selectCandidate(selectedIndex);
@@ -1576,14 +1841,21 @@
     }
   }
 
-  function setMinimized(next) {
-    minimized = next;
-    hud.classList.toggle('pawnforge-minimized', minimized);
-    minimizeEl.textContent = minimized ? '+' : '–';
-    minimizeEl.title = minimized ? 'Expand' : 'Minimize';
-    minimizeEl.setAttribute('aria-label', minimized ? 'Expand PawnForge Coach' : 'Minimize PawnForge Coach');
-    minimizeEl.setAttribute('aria-expanded', String(!minimized));
+  function applyMinimized() {
+    const collapsed = minimized;
+    if (minimizeEl.getAttribute('aria-expanded') === String(!collapsed)) return;
+    hud.classList.toggle('pawnforge-minimized', collapsed);
+    minimizeEl.textContent = collapsed ? '+' : '–';
+    minimizeEl.title = collapsed ? 'Expand' : 'Minimize';
+    minimizeEl.setAttribute('aria-label', collapsed ? 'Expand PawnForge Coach' : 'Minimize PawnForge Coach');
+    minimizeEl.setAttribute('aria-expanded', String(!collapsed));
     if (hud.style.left) keepHudInViewport();
+  }
+
+  function toggleMinimized() {
+    minimized = !minimized;
+    applyMinimized();
+    saveSettings('minimized');
   }
 
   // True only when the opponent is a computer: chess.com's computer play pages, or a lichess game
@@ -1629,145 +1901,6 @@
     return snapshot.fen.split(' ')[1] === 'w' ? last + 1 : last;
   }
 
-  function disconnectStreamPort() {
-    if (!streamPort) return;
-    const port = streamPort;
-    streamPort = null;
-    try { port.disconnect(); } catch { /* Port already disconnected. */ }
-    const handlers = [...streamHandlers.values()];
-    streamHandlers.clear();
-    for (const handler of handlers) handler.reject(new Error('Extension relay disconnected.'));
-  }
-
-  function ensureStreamPort() {
-    if (streamPort) return streamPort;
-    const port = extensionRuntime.connect({ name: 'pawnforge-stream' });
-    streamPort = port;
-    port.onDisconnect.addListener(() => {
-      if (streamPort === port) streamPort = null;
-      const reason = extensionRuntime.lastError?.message || 'Extension relay disconnected.';
-      const handlers = [...streamHandlers.values()];
-      streamHandlers.clear();
-      for (const handler of handlers) handler.reject(new Error(reason));
-    });
-    port.onMessage.addListener((message) => {
-      const handler = streamHandlerFor(message);
-      if (!handler) return;
-      const event = message?.type === 'chunk' ? message.payload : message;
-      if (event?.type === 'partial') handler.onPartial(event.result, event.depth, event.targetDepth);
-      if (event?.type === 'final') handler.resolve(event.result);
-      if (event?.type === 'error') handler.reject(new Error(event.error || 'Engine error.'));
-    });
-    return port;
-  }
-
-  function streamHandlerFor(message) {
-    if (message?.requestId !== undefined) return streamHandlers.get(message.requestId);
-    if (streamHandlers.size === 1) return streamHandlers.values().next().value;
-    return null;
-  }
-
-  function streamPortRequest(payload, { channel, relayId, controller, onPartial }) {
-    return new Promise((resolve, reject) => {
-      const { signal } = controller;
-      signal.throwIfAborted();
-      const port = ensureStreamPort();
-      let settled = false;
-      const finish = (callback, value) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        streamHandlers.delete(relayId);
-        callback(value);
-      };
-      const onAbort = () => {
-        try {
-          port.postMessage({ type: 'cancel-analysis', channel, requestId: relayId });
-        } catch { /* Port already disconnected. */ }
-        finish(reject, signal.reason);
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      streamHandlers.set(relayId, {
-        onPartial,
-        resolve: (value) => finish(resolve, value),
-        reject: (error) => finish(reject, error)
-      });
-      try {
-        port.postMessage({ type: 'analyze-position', channel, requestId: relayId, endpoint, payload });
-      } catch (error) {
-        disconnectStreamPort();
-        finish(reject, error);
-      }
-    });
-  }
-
-  async function* analysisEvents(response) {
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buffer = '';
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) return;
-        const events = (buffer + value).split(/\r?\n\r?\n/);
-        buffer = events.pop();
-        for (const event of events) {
-          const line = event.split('\n').find((entry) => entry.startsWith('data: '));
-          if (line) yield JSON.parse(line.slice(6));
-        }
-      }
-    } finally {
-      await reader.cancel().catch(() => { });
-    }
-  }
-
-  async function readStreamResult(response, onPartial) {
-    for await (const event of analysisEvents(response)) {
-      if (event.type === 'partial') onPartial(event.result, event.depth, event.targetDepth);
-      if (event.type === 'final') return event.result;
-      if (event.type === 'error') throw new Error(event.error || 'Engine error.');
-    }
-    throw new Error('Analysis stream ended before completion.');
-  }
-
-  // Each channel has its own relay slot, so piece move scores never cancel the main analysis.
-  async function relayEngineRequest(payload, { channel, relayId, controller, onPartial }) {
-    const { signal } = controller;
-    signal.throwIfAborted();
-    if (onPartial && typeof extensionRuntime.connect === 'function') {
-      return streamPortRequest(payload, { channel, relayId, controller, onPartial });
-    }
-    const cancel = () => {
-      try {
-        extensionRuntime.sendMessage({ type: 'cancel-analysis', channel, requestId: relayId }).catch(() => { });
-      } catch { /* An orphaned extension has no relay left to cancel. */ }
-    };
-    signal.addEventListener('abort', cancel, { once: true });
-    try {
-      const result = await extensionRuntime.sendMessage({ type: 'analyze-position', channel, requestId: relayId, endpoint, payload });
-      if (result?.error) throw new Error(result.error);
-      return result.data;
-    } finally {
-      signal.removeEventListener('abort', cancel);
-    }
-  }
-
-  async function engineRequest(payload, { channel, relayId, controller, directUrl = endpoint, directBody = payload, onPartial = null }) {
-    if (isExtension) return relayEngineRequest(payload, { channel, relayId, controller, onPartial });
-
-    const response = await fetch(directUrl, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(onPartial ? { ...directBody, stream: true } : directBody),
-      signal: controller.signal
-    });
-    const contentType = response.headers?.get('content-type') ?? '';
-    if (onPartial && response.ok && contentType.includes('text/event-stream') && response.body) {
-      return readStreamResult(response, onPartial);
-    }
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || `Engine returned HTTP ${response.status}`);
-    return data;
-  }
-
   const squareLabel = (square) => square.toUpperCase();
 
   // The score shown on a destination square, in the chosen format. `cp` is from the mover's view.
@@ -1798,30 +1931,10 @@
     return true;
   }
 
-  // One entry per destination square; promotions reach a square several ways, so keep the best.
-  function bestMovePerTarget(moves) {
-    const byTarget = new Map();
-    for (const move of moves) {
-      const cp = Number(move.evalCp);
-      if (typeof move.uci !== 'string' || !Number.isFinite(cp)) continue;
-      const target = move.uci.slice(2, 4);
-      if (!byTarget.has(target) || cp > byTarget.get(target).cp) byTarget.set(target, { uci: move.uci, target, cp });
-    }
-    return [...byTarget.values()];
-  }
-
   // Losses are measured against the position's best move when the main analysis has it.
   function pieceReferenceCp(fen, pieceBest) {
     const positionBest = previousAnalysis?.fen === fen ? Number(previousAnalysis.topMoves[0]?.evalCp) : Number.NaN;
     return Number.isFinite(positionBest) ? Math.max(positionBest, pieceBest) : pieceBest;
-  }
-
-  function pieceMarker(className, kind, square) {
-    const marker = document.createElement('div');
-    marker.className = `pawnforge-pointer ${className}`;
-    marker.dataset.pawnforgePointer = kind;
-    marker.dataset.square = square;
-    return marker;
   }
 
   // Piece move colours: the piece's best move is always green; the rest by what they lose against it.
@@ -1891,7 +2004,7 @@
       sessionId: instanceId,
       ...(movetime > 0 ? { movetime } : {})
     };
-    const data = await engineRequest({ fen: snapshot.fen, settings }, {
+    const data = await engine.request({ fen: snapshot.fen, settings }, {
       channel: 'piece',
       relayId: `${instanceId}:piece:${requestId}`,
       controller: pieceController,
@@ -1975,7 +2088,8 @@
       setHint('The site exposes pieces but not the side to move.');
     } else {
       setMessage('No chess position found on this page.');
-      setHint('Open a chessboard or paste a full FEN above.');
+      setHint('Open a chessboard, or paste a full FEN.');
+      miniSummaryEl.textContent = 'No board';
     }
   }
 
@@ -1984,8 +2098,7 @@
     if (optIn) {
       // Pressing Analyze on a DOM-only board is an explicit request for approximate analysis.
       approximateEl.checked = true;
-      editedSettings.add('approximate');
-      persistSettings();
+      saveSettings('approximate');
       return true;
     }
     lastPositionKey = '';
@@ -2017,7 +2130,7 @@
     // A time cap can interrupt refinement at any depth. Retry on revisits.
     return play || movetime > 0
       ? null
-      : JSON.stringify([fen, endpoint, depth, effectiveMultiPv(), movetime]);
+      : JSON.stringify([fen, endpoint, depth, multiPv, movetime]);
   }
 
   function getCachedPosition(key) {
@@ -2045,27 +2158,11 @@
     return turn !== mySide;
   }
 
-  // If the move just played was already scored in the previous position's topMoves, show its
-  // verdict right away instead of waiting for the next search to finish.
-  function judgeInstantVerdict(previous, snapshot) {
-    if (!previous || !snapshot?.fen) return null;
-    const uci = inferPlayedMove(previous.fen, snapshot.fen);
-    const best = previous.topMoves[0];
-    if (!uci || !Number.isFinite(Number(best?.evalCp))) return null;
-    const listed = previous.topMoves.find((move) => move.uci === uci);
-    if (!listed) return null;
-    const playedCp = Number(listed.evalCp);
-    const bestCp = Number(best.evalCp);
-    const deltaCp = Math.max(0, clampEval(bestCp) - clampEval(playedCp));
-    const category = uci === best.uci ? classifyLoss(0) : classifyLoss(deltaCp);
-    return { uci, mover: previous.fen.split(' ')[1], category, best, bestCp, playedCp };
-  }
-
   function skipPositionRead(force) {
     if (force || analysisInFlight || !lastPositionKey || observedPositionKey !== lastPositionKey) return false;
     if (!boardObserver || !boardObserveTarget?.isConnected || boardVersion !== lastCheckedBoardVersion) return false;
     if (Date.now() - lastPositionReadAt >= IDLE_POSITION_READ_MS || manualFen) return false;
-    const sameWorld = readSameWorldFen();
+    const sameWorld = readBridgedFen().fen;
     return !sameWorld || sameWorld === lastPositionKey;
   }
 
@@ -2084,7 +2181,8 @@
   }
 
   async function analyzePosition(force = false, { optIn = false } = {}) {
-    if (!active) return;
+    // A tab nobody is looking at must not compete for the engine; onVisibilityChange resumes it.
+    if (!active || document.hidden) return;
     updateBotRow();
     if (skipPositionRead(force)) return;
 
@@ -2117,7 +2215,8 @@
     lastPositionKey = snapshot.fen;
     currentSnapshot = snapshot;
     const play = botPlayRequest(snapshot);
-    const instantVerdict = !play ? judgeInstantVerdict(previousAnalysis, snapshot) : null;
+    // A move the last search already scored gets its verdict before the new search finishes.
+    const instantVerdict = !play ? judgePlayedMove(previousAnalysis, snapshot) : null;
 
     if (waitingForMyTurn(snapshot)) {
       clearAnalysisUi({ keepEvalBar: true, keepVerdict: Boolean(instantVerdict) });
@@ -2136,9 +2235,12 @@
       return;
     }
 
-    clearAnalysisUi({ keepEvalBar: true, keepVerdict: Boolean(instantVerdict) });
-    if (instantVerdict) renderVerdict(instantVerdict);
-    setMessage(`Analyzing ${snapshot.source || 'position'}...`);
+    // An automatic retry keeps the lines from the interrupted search until new ones arrive.
+    if (!failedAnalysis || shownFen !== snapshot.fen) {
+      clearAnalysisUi({ keepEvalBar: true, keepVerdict: Boolean(instantVerdict) });
+      if (instantVerdict) renderVerdict(instantVerdict);
+      setMessage(`Analyzing ${snapshot.source || 'position'}...`);
+    }
     setHint('PawnForge is checking the strongest legal continuations.');
     analysisInFlight = true;
     analysisController = new AbortController();
@@ -2165,11 +2267,32 @@
     }
     if (error?.name === 'AbortError' || requestId !== analysisRequest) return;
     lastPositionKey = '';
+    const { message, advice, canRetry } = describeFailure(error);
     const delay = Math.min(failedAnalysis ? failedAnalysis.delay * 2 : INITIAL_RETRY_MS, MAX_RETRY_MS);
-    failedAnalysis = { fen: snapshot.fen, delay, retryAt: Date.now() + delay };
+    // A refused position stays refused, so wait for a new one or for the user to press Analyze.
+    failedAnalysis = { fen: snapshot.fen, delay, retryAt: canRetry ? Date.now() + delay : Number.POSITIVE_INFINITY };
+    const next = canRetry ? `Retrying in ${delay / 1000}s. Choose Analyze to retry now.` : advice;
+    const reason = `${error?.message || endpoint} · ${next}`;
+    // Lines from the depths that did finish are still valid.
+    if (shownFen === snapshot.fen) {
+      evalBarEl.classList.remove('pawnforge-analyzing');
+      setHint(`Search interrupted; showing the last completed depth. ${reason}`);
+      return;
+    }
     clearAnalysisUi();
-    setMessage('Engine unavailable. Start PawnForge and check the endpoint.');
-    setHint(`${error?.message || endpoint} · Retrying in ${delay / 1000}s. Choose Analyze to retry now.`);
+    setMessage(message);
+    setHint(reason);
+    miniSummaryEl.textContent = message.split('.')[0];
+  }
+
+  // `error.status` is the server's HTTP status, or undefined when it could not be reached.
+  function describeFailure({ status } = {}) {
+    if (status === undefined) return { message: 'Engine unavailable. Start PawnForge and check the API address.', canRetry: true };
+    if (status === 429) return { message: 'The engine is busy.', canRetry: true };
+    if (status === 503) return { message: 'Stockfish is not ready on the PawnForge server.', canRetry: true };
+    if (status >= 500) return { message: 'The engine could not finish this search.', canRetry: true };
+    if (status === 400) return { message: 'PawnForge cannot analyze this position.', advice: 'Check the side to move, or paste a full FEN.', canRetry: false };
+    return { message: 'PawnForge refused the request.', advice: 'Update and restart the local PawnForge server, then choose Analyze.', canRetry: false };
   }
 
   async function runPositionAnalysis(snapshot, requestId, checkedVersion, cacheKey) {
@@ -2187,7 +2310,7 @@
       return;
     }
     currentSnapshot = latestSnapshot;
-    if (cacheKey && Array.isArray(data?.topMoves) && data.topMoves.length > 0) {
+    if (cacheKey && Array.isArray(data?.topMoves) && data.topMoves.length > 0 && !data.stoppedAtDepth) {
       setCachedPosition(cacheKey, data);
     }
     if (play) renderBotResult(data, play);
@@ -2201,15 +2324,15 @@
       controller: analysisController
     };
     if (play) {
-      return engineRequest({ fen, play }, {
+      return engine.request({ fen, play }, {
         ...options,
         directUrl: new URL('/api/play/move', endpoint),
         directBody: { fen, ...play }
       });
     }
-    const settings = { depth, multiPv: effectiveMultiPv(), sessionId: instanceId };
+    const settings = { depth, multiPv: multiPv, sessionId: instanceId };
     if (movetime > 0) settings.movetime = movetime;
-    return engineRequest({ fen, settings }, {
+    return engine.request({ fen, settings }, {
       ...options,
       onPartial(partial, completedDepth, targetDepth) {
         if (!active || requestId !== analysisRequest) return;
@@ -2224,7 +2347,7 @@
   async function refreshPosition(snapshot, checkedVersion) {
     // Approximate DOM boards can change turn outside the observed board (move list / clock).
     if (snapshot.approximate) return detectCurrentPosition();
-    const fen = manualFen || readSameWorldFen();
+    const fen = manualFen || readBridgedFen().fen;
     if (fen && fen !== snapshot.fen) return { ...snapshot, fen };
     if (boardVersion !== checkedVersion || (!fen && snapshot.source === 'page FEN')) {
       return detectCurrentPosition();
@@ -2246,7 +2369,7 @@
     previousAnalysis = null;
     clearVerdict();
     if (!data.uci) {
-      setMessage('The engine returned no legal moves for this position.');
+      setMessage(describeGameOver(data.evalCp));
       return;
     }
     renderCandidates([{ uci: data.uci, evalCp: data.evalCp, pv: data.uci }]);
@@ -2255,18 +2378,22 @@
   }
 
   function renderPositionResult(snapshot, data) {
-    const verdict = previousAnalysis && judgePlayedMove(previousAnalysis, snapshot, data);
+    const verdict = judgePlayedMove(previousAnalysis, snapshot, data);
     const hasMoves = Array.isArray(data.topMoves) && data.topMoves.length > 0;
     previousAnalysis = hasMoves ? { fen: snapshot.fen, topMoves: data.topMoves } : null;
     if (!hasMoves) {
       clearAnalysisUi();
-      setMessage('The engine returned no legal moves for this position.');
+      setMessage(describeGameOver(data.bestEvalCp));
       renderVerdict(verdict);
       return;
     }
     renderVerdict(verdict);
     renderCandidates(data.topMoves);
     const turn = snapshot.fen.split(' ')[1] === 'b' ? 'Black' : 'White';
+    if (data.stoppedAtDepth) {
+      setHint(`The search reached its time limit at depth ${data.stoppedAtDepth} of ${depth}. Choose a lower depth for faster results.`);
+      return;
+    }
     setHint(snapshot.approximate ? `Approximate: ${turn} to move (${snapshot.sideSource}); castling and en passant disabled; draw counters unknown. Paste a full FEN for accurate results.` : `Source: ${snapshot.source || 'position'}. Select a line to move the highlights.`);
   }
 
@@ -2292,7 +2419,7 @@
   async function loadSettings() {
     if (!extensionStorage) return;
     try {
-      const stored = await extensionStorage.get(['endpoint', 'approximate', 'depth', 'multiPv', 'movetime', 'multiArrows', 'onlyMyTurn', 'weaker', 'minimized', 'botMode', 'pieceScores', 'pieceScoreFormat', 'hudPosition']);
+      const stored = await extensionStorage.get([...settingValues.keys()]);
       // A stored value applies only when it is valid and the user has not changed that setting meanwhile.
       const apply = (key, isValid, set) => {
         if (!editedSettings.has(key) && isValid(stored[key])) set(stored[key]);
@@ -2300,7 +2427,7 @@
       apply('endpoint', (value) => typeof value === 'string' && parseLocalEndpoint(value) !== null, (value) => { endpoint = parseLocalEndpoint(value).toString(); });
       apply('approximate', isBoolean, (value) => { approximateEl.checked = value; });
       apply('weaker', isBoolean, (value) => { weakerEl.checked = value; });
-      apply('minimized', isBoolean, setMinimized);
+      apply('minimized', isBoolean, (value) => { minimized = value; });
       apply('depth', (value) => DEPTH_CHOICES.includes(value), (value) => { depth = value; });
       apply('multiPv', (value) => MULTI_PV_CHOICES.has(value), (value) => { multiPv = value; });
       apply('movetime', (value) => MOVETIME_CHOICES.has(value), (value) => { movetime = value; });
@@ -2312,6 +2439,7 @@
       apply('hudPosition', isHudPosition, (value) => {
         positionHud(value.left, value.top, hud.getBoundingClientRect());
       });
+      applyMinimized();
       pieceScoresEl.checked = pieceScoresEnabled;
       pieceFormatEl.value = pieceScoreFormat;
       botModeEl.value = botMode;
@@ -2330,13 +2458,28 @@
     }
   }
 
-  function persistSettings() {
+  const settingValues = new Map([
+    ['endpoint', () => endpoint],
+    ['approximate', () => approximateEl.checked],
+    ['weaker', () => weakerEl.checked],
+    ['depth', () => depth],
+    ['multiPv', () => multiPv],
+    ['movetime', () => movetime],
+    ['multiArrows', () => multiArrows],
+    ['onlyMyTurn', () => onlyMyTurn],
+    ['minimized', () => minimized],
+    ['botMode', () => botMode],
+    ['pieceScores', () => pieceScoresEnabled],
+    ['pieceScoreFormat', () => pieceScoreFormat],
+    ['hudPosition', () => hudPosition]
+  ]);
+
+  // Stores only the settings the user just changed: other tabs may have changed the rest.
+  function saveSettings(...keys) {
+    for (const key of keys) editedSettings.add(key);
     if (!extensionStorage || !extensionContextAlive()) return;
     try {
-      extensionStorage.set({
-        endpoint, depth, multiPv, movetime, multiArrows, onlyMyTurn, minimized, botMode, pieceScoreFormat, hudPosition,
-        pieceScores: pieceScoresEnabled, approximate: approximateEl.checked, weaker: weakerEl.checked
-      }).catch(() => { });
+      extensionStorage.set(Object.fromEntries(keys.map((key) => [key, settingValues.get(key)()]))).catch(() => { });
     } catch (_error) {
       // The extension was reloaded; the next poll shuts this orphaned instance down.
     }
@@ -2375,8 +2518,7 @@
   function onMouseUp() {
     if (!dragging) return;
     dragging = false;
-    editedSettings.add('hudPosition');
-    persistSettings();
+    saveSettings('hudPosition');
   }
 
   function isEditableTarget(target) {
@@ -2392,9 +2534,7 @@
       setActive(!active);
     } else if (event.code === 'KeyM') {
       event.preventDefault();
-      setMinimized(!minimized);
-      editedSettings.add('minimized');
-      persistSettings();
+      toggleMinimized();
     } else if (event.code === 'KeyC' && !copyFenEl.disabled) {
       event.preventDefault();
       copyFenEl.click();
@@ -2415,11 +2555,15 @@
     analysisController?.abort();
     pieceRequest += 1;
     pieceController?.abort();
-    disconnectStreamPort();
+    engine.disconnect();
   }
 
   function onPageShow(event) {
     if (event.persisted && active) void analyzePosition(false);
+  }
+
+  function onVisibilityChange() {
+    if (!document.hidden && active) void analyzePosition(false);
   }
 
   // Stops an instance whose extension context died or whose HUD was replaced by a newer instance.
@@ -2428,12 +2572,11 @@
     active = false;
     analysisRequest += 1;
     analysisController?.abort();
-    disconnectStreamPort();
+    engine.disconnect();
     boardSizeObserver?.disconnect();
     boardObserver?.disconnect();
     boardObserver = null;
     boardObserveTarget = null;
-    cachedBoardElement = null;
     window.clearTimeout(boardSettleTimer);
     window.clearTimeout(stabilityTimer);
     window.clearInterval(pollTimer);
@@ -2447,6 +2590,7 @@
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('pagehide', onPageHide);
     window.removeEventListener('pageshow', onPageShow);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
     hudSizeObserver?.disconnect();
     document.removeEventListener('pointerdown', onBoardPointerDown, true);
     removePointers();
@@ -2479,28 +2623,21 @@
   }
 
   approximateEl.addEventListener('change', () => {
-    editedSettings.add('approximate');
-    persistSettings();
+    saveSettings('approximate');
     lastPositionKey = '';
     void analyzePosition(true);
   });
   switchEl.addEventListener('change', () => setActive(switchEl.checked));
-  minimizeEl.addEventListener('click', () => {
-    setMinimized(!minimized);
-    editedSettings.add('minimized');
-    persistSettings();
-  });
+  minimizeEl.addEventListener('click', toggleMinimized);
   weakerEl.addEventListener('change', () => {
-    editedSettings.add('weaker');
-    let linesChanged = false;
+    const changed = ['weaker'];
     if (weakerEl.checked && multiPv < 3) {
       multiPv = 3;
       linesEl.value = '3';
-      editedSettings.add('multiPv');
-      linesChanged = true;
+      changed.push('multiPv');
     }
-    persistSettings();
-    if (linesChanged) {
+    saveSettings(...changed);
+    if (changed.includes('multiPv')) {
       lastPositionKey = '';
       void analyzePosition(true);
       return;
@@ -2512,15 +2649,13 @@
   sideEl.addEventListener('change', () => {
     sideMode = sideEl.value;
     manualSidePlacement = null;
-    persistSettings();
     lastPositionKey = '';
     void analyzePosition(true);
   });
   botModeEl.addEventListener('change', () => {
     if (!BOT_MODES.includes(botModeEl.value)) return;
     botMode = botModeEl.value;
-    editedSettings.add('botMode');
-    persistSettings();
+    saveSettings('botMode');
     previousAnalysis = null;
     lastPositionKey = '';
     void analyzePosition(true);
@@ -2529,8 +2664,7 @@
     const value = Number(depthEl.value);
     if (!DEPTH_CHOICES.includes(value)) return;
     depth = value;
-    editedSettings.add('depth');
-    persistSettings();
+    saveSettings('depth');
     // Evaluations from different depths are not comparable, so start a fresh move history.
     previousAnalysis = null;
     lastPositionKey = '';
@@ -2540,19 +2674,19 @@
     const value = Number(linesEl.value);
     if (!MULTI_PV_CHOICES.has(value)) return;
     multiPv = value;
-    editedSettings.add('multiPv');
+    const changed = ['multiPv'];
     if (multiPv < 3) {
       if (multiArrows) {
         multiArrows = false;
         multiArrowsEl.checked = false;
-        editedSettings.add('multiArrows');
+        changed.push('multiArrows');
       }
       if (weakerEl.checked) {
         weakerEl.checked = false;
-        editedSettings.add('weaker');
+        changed.push('weaker');
       }
     }
-    persistSettings();
+    saveSettings(...changed);
     lastPositionKey = '';
     void analyzePosition(true);
   });
@@ -2560,24 +2694,21 @@
     const value = Number(movetimeEl.value);
     if (!MOVETIME_CHOICES.has(value)) return;
     movetime = value;
-    editedSettings.add('movetime');
-    persistSettings();
+    saveSettings('movetime');
     previousAnalysis = null;
     lastPositionKey = '';
     void analyzePosition(true);
   });
   multiArrowsEl.addEventListener('change', () => {
     multiArrows = multiArrowsEl.checked;
-    editedSettings.add('multiArrows');
-    let linesChanged = false;
+    const changed = ['multiArrows'];
     if (multiArrows && multiPv < 3) {
       multiPv = 3;
       linesEl.value = '3';
-      editedSettings.add('multiPv');
-      linesChanged = true;
+      changed.push('multiPv');
     }
-    persistSettings();
-    if (linesChanged) {
+    saveSettings(...changed);
+    if (changed.includes('multiPv')) {
       lastPositionKey = '';
       void analyzePosition(true);
       return;
@@ -2586,15 +2717,13 @@
   });
   onlyMyTurnEl.addEventListener('change', () => {
     onlyMyTurn = onlyMyTurnEl.checked;
-    editedSettings.add('onlyMyTurn');
-    persistSettings();
+    saveSettings('onlyMyTurn');
     lastPositionKey = '';
     void analyzePosition(true);
   });
   pieceScoresEl.addEventListener('change', async () => {
     pieceScoresEnabled = pieceScoresEl.checked;
-    editedSettings.add('pieceScores');
-    persistSettings();
+    saveSettings('pieceScores');
     clearPieceScores();
     if (pieceScoresEnabled && await claimFairPlayReminder() && active && pieceScoresEnabled && !pieceStatusEl.textContent) {
       pieceStatusEl.textContent = FAIR_PLAY_NOTICE;
@@ -2603,8 +2732,7 @@
   pieceFormatEl.addEventListener('change', () => {
     if (!PIECE_SCORE_FORMATS.includes(pieceFormatEl.value)) return;
     pieceScoreFormat = pieceFormatEl.value;
-    editedSettings.add('pieceScoreFormat');
-    persistSettings();
+    saveSettings('pieceScoreFormat');
     // Re-label the scores already on the board; no new engine request is needed.
     if (pieceScores?.moves) renderPieceScores();
   });
@@ -2658,8 +2786,7 @@
       endpoint = value.toString();
       endpointEl.value = endpoint;
       positionCache.clear();
-      editedSettings.add('endpoint');
-      persistSettings();
+      saveSettings('endpoint');
       lastPositionKey = '';
       setMessage('API endpoint saved.');
       void analyzePosition(true);
@@ -2694,6 +2821,7 @@
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('pagehide', onPageHide);
   window.addEventListener('pageshow', onPageShow);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   hudSizeObserver = typeof ResizeObserver === 'function'
     ? new ResizeObserver(() => { if (hud.style.left) keepHudInViewport(); })
     : null;

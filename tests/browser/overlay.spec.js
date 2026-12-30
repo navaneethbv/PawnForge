@@ -1065,3 +1065,171 @@ test('undo during cancellation retries the original position', async ({ page }) 
   await expect(page.locator('#pawnforge-hud-msg')).toContainText('H7');
   expect(await page.evaluate(() => window.positions)).toEqual([blackToMove, blackToMove]);
 });
+
+const moves = [
+  { uci: 'g1f3', evalCp: 30, pv: 'g1f3 b8c6' },
+  { uci: 'e2e4', evalCp: 25, pv: 'e2e4' }
+];
+
+// Stands in for the extension APIs, with settings kept in window.stored.
+async function fakeExtension(page, stored = {}) {
+  await page.evaluate((initial) => {
+    window.stored = initial;
+    window.chrome = {
+      runtime: { id: 'test', sendMessage: async () => ({ error: 'offline' }), onMessage: { addListener: () => {} } },
+      storage: { local: { get: async () => ({ ...window.stored }), set: async (value) => { Object.assign(window.stored, value); } } }
+    };
+  }, stored);
+}
+
+test('highlights move to a bigger board that appears after a small one', async ({ page }) => {
+  await routeAnalysis(page);
+  await chessComFixture(page);
+  await page.evaluate(() => {
+    const main = document.querySelector('.board');
+    const mini = main.cloneNode(true);
+    mini.id = 'mini';
+    mini.style.cssText = 'position:absolute;left:600px;top:0;width:200px;height:200px';
+    for (const piece of mini.querySelectorAll('.piece')) {
+      for (const side of ['left', 'top', 'width', 'height']) piece.style[side] = `${parseFloat(piece.style[side]) * 200 / 480}px`;
+    }
+    document.body.append(mini);
+    main.hidden = true;
+  });
+  await injectOverlay(page);
+  await page.locator('#pawnforge-approximate').check();
+  const target = page.locator('[data-pawnforge-pointer="target"]');
+  await expect(target).toBeVisible();
+  expect((await target.boundingBox()).x).toBeGreaterThan(600);
+  await page.evaluate(() => { document.querySelector('.board').hidden = false; });
+  await expect.poll(async () => (await target.boundingBox())?.x).toBe(7 * 60 + 2);
+});
+
+for (const ghost of [true, false]) {
+  test(`a piece held over another square is not read as a move (${ghost ? 'with' : 'without'} a ghost)`, async ({ page }) => {
+    const fens = await routeAnalysis(page);
+    await lichessBlackFixture(page);
+    await injectOverlay(page);
+    await page.locator('#pawnforge-approximate').check();
+    const position = `${start.split(' ')[0]} w - - 0 1`;
+    await expect.poll(() => fens.at(-1)).toBe(position);
+    await page.evaluate((showGhost) => {
+      // Seen from Black, e2 is the fourth column and second row; the piece is held over e4.
+      const pawn = [...document.querySelectorAll('.main-board cg-board piece')].find((piece) => piece.style.transform === 'translate(180px, 60px)');
+      const marker = document.querySelector('.main-board .ghost');
+      if (showGhost) Object.assign(marker.style, { visibility: 'visible', left: '0', top: '0', transform: 'translate(180px,60px)' });
+      pawn.classList.add('dragging');
+      pawn.style.transform = 'translate(180px,180px)';
+    }, ghost);
+    await page.waitForTimeout(500);
+    expect(new Set(fens)).toEqual(new Set([position]));
+    // Dropping it there plays the move.
+    await page.evaluate(() => {
+      document.querySelector('.dragging').classList.remove('dragging');
+      document.querySelector('.main-board .ghost').style.visibility = 'hidden';
+    });
+    await expect.poll(() => fens.at(-1).split(' ')[0]).toBe('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR');
+  });
+}
+
+test('a refused position is explained and not retried', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/api/analyze/position', (route) => {
+    requests += 1;
+    return route.fulfill({ status: 400, json: { error: 'Side not to move is in check.' } });
+  });
+  await page.setContent('<!doctype html><body></body>');
+  await injectOverlay(page);
+  await useStartFen(page);
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('cannot analyze this position');
+  await expect(page.locator('#pawnforge-hint')).toContainText('Side not to move is in check.');
+  await page.waitForTimeout(1500);
+  expect(requests).toBe(1);
+});
+
+test('lines from finished depths survive a failed search and its retry', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/api/analyze/position', (route) => {
+    requests += 1;
+    if (requests > 1) return route.abort();
+    const events = [{ type: 'partial', depth: 18, targetDepth: 20, result: { topMoves: moves } }, { type: 'error', error: 'Engine process exited', status: 500 }];
+    return route.fulfill({ contentType: 'text/event-stream', body: events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') });
+  });
+  await page.setContent('<!doctype html><body></body>');
+  await injectOverlay(page);
+  await useStartFen(page);
+  await expect(page.locator('#pawnforge-hint')).toContainText('showing the last completed depth');
+  await expect.poll(() => requests).toBeGreaterThan(1);
+  await expect(page.locator('#pawnforge-hud-candidates button')).toHaveCount(2);
+});
+
+test('a search stopped by its time limit says so and is not cached', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/api/analyze/position', (route) => {
+    requests += 1;
+    return route.fulfill({ json: { topMoves: moves, stoppedAtDepth: 6 } });
+  });
+  await page.setContent('<!doctype html><body></body>');
+  await injectOverlay(page);
+  await useStartFen(page);
+  await expect(page.locator('#pawnforge-hint')).toContainText('time limit at depth 6 of 8');
+  await page.evaluate(() => { window.__PAWNFORGE_FEN__ = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'; });
+  const before = requests;
+  await page.getByRole('button', { name: 'Follow board' }).click();
+  await expect.poll(() => requests).toBe(before + 1);
+});
+
+test('checkmate and stalemate are named', async ({ page }) => {
+  let bestEvalCp = -100000;
+  await page.route('**/api/analyze/position', (route) => route.fulfill({ json: { topMoves: [], bestEvalCp } }));
+  await page.setContent('<!doctype html><body></body>');
+  await injectOverlay(page);
+  await useStartFen(page);
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('Checkmate');
+  bestEvalCp = 0;
+  await page.locator('#pawnforge-analyze').click();
+  await expect(page.locator('#pawnforge-hud-msg')).toContainText('Stalemate');
+});
+
+test('changing one setting leaves settings changed in another tab alone', async ({ page }) => {
+  await page.setContent('<!doctype html><body></body>');
+  await fakeExtension(page, { depth: 8 });
+  await injectOverlay(page);
+  await expect(page.locator('#pawnforge-depth')).toHaveValue('8');
+  await page.evaluate(() => { window.stored.depth = 20; });
+  await page.locator('#pawnforge-only-my-turn').check();
+  expect(await page.evaluate(() => window.stored)).toMatchObject({ depth: 20, onlyMyTurn: true });
+});
+
+test('a hidden tab waits until it is shown before using the engine', async ({ page }) => {
+  const fens = await routeAnalysis(page);
+  await chessComFixture(page);
+  await page.evaluate((fen) => {
+    window.__PAWNFORGE_FEN__ = fen;
+    window.tabHidden = true;
+    Object.defineProperty(document, 'hidden', { get: () => window.tabHidden });
+  }, blackToMove);
+  await injectOverlay(page);
+  await page.waitForTimeout(500);
+  expect(fens).toEqual([]);
+  await page.evaluate(() => {
+    window.tabHidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect.poll(() => fens).toEqual([blackToMove]);
+});
+
+test('the coach switch shows keyboard focus, and reduced motion stops the pulse', async ({ page }) => {
+  await routeAnalysis(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await chessComFixture(page);
+  await injectOverlay(page);
+  await page.locator('#pawnforge-approximate').check();
+  const origin = page.locator('[data-pawnforge-pointer="origin"]');
+  await expect(origin).toBeVisible();
+  expect(await origin.evaluate((element) => getComputedStyle(element).animationName)).toBe('none');
+  await page.locator('#pawnforge-minimize').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('#pawnforge-coach-switch')).toBeFocused();
+  expect(await page.locator('.pawnforge-slider').evaluate((element) => getComputedStyle(element).outlineStyle)).toBe('solid');
+});

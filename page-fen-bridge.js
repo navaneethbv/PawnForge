@@ -31,13 +31,23 @@
     }
   }
 
+  // Site-owned objects can throw while the page is updating; the other sources still apply.
+  function callFen(owner) {
+    try {
+      return typeof owner?.fen === 'function' ? owner.fen() : null;
+    } catch {
+      return null;
+    }
+  }
+
   function readFen() {
     const values = [
-      typeof window.game?.fen === 'function' ? window.game.fen() : null,
-      typeof window.chess?.fen === 'function' ? window.chess.fen() : null,
+      callFen(window.game),
+      callFen(window.chess),
       window.__PAWNFORGE_FEN__,
       readChessComBoard(),
       document.querySelector('input#fenInput, input[name="fen"], input.fen')?.value,
+      // lichess analysis board: <div class="pair"><label>FEN</label><input class="copyable" value="...">
       ...[...document.querySelectorAll('.pair input.copyable')].map((input) => input.value)
     ];
     return values.find(hasFenPrefix) || '';

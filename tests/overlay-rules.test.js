@@ -7,7 +7,11 @@ import { classify, clampEval } from '../chess-analysis.js';
 async function loadRules() {
   const context = vm.createContext({});
   const source = await readFile('overlay.js', 'utf8');
-  return vm.runInContext(source.slice(source.indexOf('function createRules()'), source.indexOf('function createBoard(')) + 'createRules()', context);
+  // The rules are the first section of overlay.js and need nothing from the page.
+  const start = source.indexOf('// ── Chess rules');
+  const end = source.indexOf('// ── Board');
+  assert.ok(start >= 0 && end > start, 'overlay.js keeps its section headings');
+  return vm.runInContext(`(() => {\n${source.slice(start, end)}\nreturn { classifyLoss, clampEval, judgePlayedMove };\n})()`, context);
 }
 
 // Content scripts cannot import modules, so the overlay has its own copy of these limits.
